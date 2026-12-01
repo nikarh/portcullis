@@ -468,14 +468,15 @@ where
     where
         Hosts: HostResolver,
     {
-        self.apply_with(state, hosts, host_resolvers, monitor_all, |_| {})
+        self.apply_with(state, hosts, host_resolvers, monitor_all, |_| {}, |_| {})
             .map(|update| update.plan)
     }
 
-    /// `apply`, calling `before` with the plan just before its rules are put in place.
+    /// `apply`, calling `before` with the plan just before its rules are put in place, and
+    /// `in_place` with it as soon as the kernel took them, before anything else.
     ///
     /// When the rules in place are those of the plan already (the last update put them in
-    /// place, see [`Plan::same_rules`]), nothing is put in place and `before` isn't called:
+    /// place, see [`Plan::same_rules`]), nothing is put in place and neither is called:
     /// changes of the state that don't change the rules, such as Docker's report of a
     /// container found before it, cost no update.
     pub fn apply_with<Hosts>(
@@ -485,6 +486,7 @@ where
         host_resolvers: &[IpAddr],
         monitor_all: bool,
         before: impl FnOnce(&Plan),
+        in_place: impl FnOnce(&Plan),
     ) -> Result<Update, FirewallError>
     where
         Hosts: HostResolver,
@@ -527,6 +529,7 @@ where
         // the next one writes every chain again.
         let now_installed =
             render_apply_script(&plan, self.options, installed.as_mut(), &mut batch);
+        let rendered = started.elapsed();
         before(&plan);
         let mut now_installed = match self.runner.run(&batch) {
             Ok(()) => now_installed,
@@ -541,6 +544,8 @@ where
             }
             Err(error) => return Err(error),
         };
+        let sent = started.elapsed();
+        in_place(&plan);
         for renewal in std::mem::take(&mut now_installed.renewals) {
             let set = TimeoutSet {
                 name: &renewal.set,
@@ -553,7 +558,14 @@ where
         now_installed.applied = Some(plan.clone());
         *installed = Some(now_installed);
         drop(installed);
-        debug!(plan = ?planned, total = ?started.elapsed(), "nftables update timings");
+        debug!(
+            plan = ?planned,
+            render = ?rendered,
+            sent = ?sent,
+            commands = batch.commands.len(),
+            total = ?started.elapsed(),
+            "nftables update timings"
+        );
         Ok(Update {
             plan,
             changed: true,
@@ -3223,13 +3235,21 @@ impl NftRunner for NetlinkRunner {
             trace!(script = %batch, "putting rules in place");
         }
         let mut buffer = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
+        let started = Instant::now();
         let origins = Encoder::new(&mut buffer).batch(batch);
+        let encoded = started.elapsed();
         let result = self.send(&mut buffer, |message| {
             message
                 .and_then(|message| origins.get(message))
                 .and_then(|origin| batch.commands.get(*origin))
                 .map_or_else(|| "the batch".to_string(), short)
         });
+        debug!(
+            encode = ?encoded,
+            kernel = ?started.elapsed().saturating_sub(encoded),
+            bytes = buffer.len(),
+            "batch timings"
+        );
         // Most updates are small: the room a large one (the first) took isn't kept.
         if buffer.capacity() > KEPT_BUFFER {
             *buffer = Vec::new();
@@ -4158,7 +4178,7 @@ add chain bridge portcullis arp_check_monitor
         let apply = |state: &RuntimeState, answers: &mut Answers| {
             let mut before = false;
             let update = firewall
-                .apply_with(state, answers, &[], false, |_| before = true)
+                .apply_with(state, answers, &[], false, |_| before = true, |_| {})
                 .expect("apply");
             assert_eq!(before, update.changed);
             update.changed

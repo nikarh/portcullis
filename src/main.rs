@@ -582,12 +582,18 @@ impl Applier {
         let result = {
             let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
             let directory = &self.directory;
+            let source_hold = &self.source_hold;
             self.firewall.apply_with(
                 state,
                 &mut *hosts,
                 self.host_dns.resolvers(),
                 self.monitor_all,
                 |plan| directory.expect(plan),
+                // Before anything else: packets held for the rules go through them.
+                |plan| {
+                    directory.update(plan);
+                    source_hold.rules_applied();
+                },
             )
         };
         self.save_owners();
@@ -607,14 +613,12 @@ impl Applier {
             }
             Ok(Update { plan, .. }) => {
                 self.failures = 0;
-                self.directory.update(&plan);
                 // "applied" closes an update: everything it caused comes before it.
                 self.report_changes(state, &plan);
                 self.bus.applied(
                     plan.sources.iter().map(|source| source.address).collect(),
                     plan.unresolved_hosts.clone(),
                 );
-                self.source_hold.rules_applied();
                 let _ = self.refresh.send(());
                 info!("firewall rules applied");
                 debug!(
