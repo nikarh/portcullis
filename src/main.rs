@@ -465,6 +465,8 @@ struct Applier {
     managed: HashMap<IpAddr, Managed>,
     /// The container (and its MAC) each container address belonged to at the last update.
     owners: Owners,
+    /// Forgets the tracked connections of addresses that change hands.
+    connections: conntrack::Forgetter,
     /// Containers already reported as not having observable DNS.
     unobservable_reported: HashSet<String>,
     /// Containers whose bridge port can't be found, and why, as last reported.
@@ -649,7 +651,7 @@ impl Applier {
     /// for a new owner are applied (see `conntrack` and `owners`).
     fn forget_reassigned_connections(&mut self, state: &RuntimeState) {
         let reassigned = self.owners.update(state);
-        if let Err(error) = conntrack::forget(&reassigned) {
+        if let Err(error) = self.connections.forget(&reassigned) {
             warn!(%error, "can't forget the tracked connections of reassigned addresses; a container that got a removed container's address may keep using its connections");
         }
         if let Err(error) = self.owners.save() {
@@ -1032,6 +1034,7 @@ fn run(config: &Config) -> Result<(), MainError> {
             warn!(%error, "can't read who container addresses belonged to at the last run");
             Owners::default()
         }),
+        connections: conntrack::Forgetter::default(),
         unobservable_reported: HashSet::new(),
         port_problems: HashSet::new(),
         missing_ports_reported: HashSet::new(),

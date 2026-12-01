@@ -14,7 +14,7 @@ use std::net::IpAddr;
 use netlink_sys::protocols::NETLINK_NETFILTER;
 use tracing::debug;
 
-use crate::nfnetlink::{attribute, attributes};
+use crate::nfnetlink::{attributes, push_attribute, push_nested};
 use crate::rtnetlink::RouteSocket;
 
 const NFNL_SUBSYS_CTNETLINK: u16 = 1;
@@ -65,18 +65,41 @@ impl Tracked {
     }
 }
 
-/// Delete every tracked connection from, to or translated to one of `addresses`. Returns
-/// how many were deleted.
-pub fn forget(addresses: &HashSet<IpAddr>) -> io::Result<usize> {
-    if addresses.is_empty() {
-        return Ok(0);
+/// Forgets the tracked connections of addresses that change hands. The socket is opened
+/// when first needed, and kept.
+#[derive(Default)]
+pub struct Forgetter {
+    socket: Option<RouteSocket>,
+}
+
+impl Forgetter {
+    /// Delete every tracked connection from, to or translated to one of `addresses`.
+    /// Returns how many were deleted.
+    pub fn forget(&mut self, addresses: &HashSet<IpAddr>) -> io::Result<usize> {
+        if addresses.is_empty() {
+            return Ok(0);
+        }
+        let socket = match &mut self.socket {
+            Some(socket) => socket,
+            None => self
+                .socket
+                .insert(RouteSocket::open_protocol(NETLINK_NETFILTER)?),
+        };
+        let result = forget(socket, addresses);
+        if result.is_err() {
+            // Whatever it failed on, the next one starts on a new socket.
+            self.socket = None;
+        }
+        result
     }
-    let mut socket = RouteSocket::open_protocol(NETLINK_NETFILTER)?;
+}
+
+fn forget(socket: &mut RouteSocket, addresses: &HashSet<IpAddr>) -> io::Result<usize> {
     let mut found = Vec::new();
     socket.exchange(
         (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_GET,
         NLM_F_DUMP,
-        &nfgenmsg(AF_UNSPEC),
+        |request| request.extend_from_slice(&nfgenmsg(AF_UNSPEC)),
         |message_type, body| {
             if message_type == (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_NEW {
                 found.extend(parse(body).filter(|tracked| tracked.involves(addresses)));
@@ -91,15 +114,16 @@ pub fn forget(addresses: &HashSet<IpAddr>) -> io::Result<usize> {
         } else {
             AF_INET6
         };
-        let mut request = nfgenmsg(family);
-        request.extend(attribute(CTA_TUPLE_ORIG | NLA_F_NESTED, &tracked.tuple));
-        if let Some(zone) = &tracked.zone {
-            request.extend(attribute(CTA_ZONE, zone));
-        }
         match socket.exchange(
             (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_DELETE,
             NLM_F_ACK,
-            &request,
+            |request| {
+                request.extend_from_slice(&nfgenmsg(family));
+                push_attribute(request, CTA_TUPLE_ORIG | NLA_F_NESTED, &tracked.tuple);
+                if let Some(zone) = &tracked.zone {
+                    push_attribute(request, CTA_ZONE, zone);
+                }
+            },
             |_, _| true,
         ) {
             Ok(()) => deleted += 1,
@@ -135,15 +159,15 @@ impl Lookup {
         } else {
             AF_INET6
         };
-        let mut request = nfgenmsg(family);
-        request.extend(attribute(
-            CTA_TUPLE_ORIG | NLA_F_NESTED,
-            &encode_tuple(tuple),
-        ));
         match self.socket.exchange(
             (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_GET,
             NLM_F_ACK,
-            &request,
+            |request| {
+                request.extend_from_slice(&nfgenmsg(family));
+                push_nested(request, CTA_TUPLE_ORIG, |request| {
+                    push_tuple(request, tuple);
+                });
+            },
             |_, _| true,
         ) {
             Ok(()) => Ok(true),
@@ -153,32 +177,33 @@ impl Lookup {
     }
 }
 
-/// The attributes of a tuple.
-fn encode_tuple(tuple: &Tuple) -> Vec<u8> {
-    let mut ip = Vec::new();
-    for (address, (v4, v6)) in [
-        (tuple.source.0, (CTA_IP_V4_SRC, CTA_IP_V6_SRC)),
-        (tuple.destination.0, (CTA_IP_V4_DST, CTA_IP_V6_DST)),
-    ] {
-        match address {
-            IpAddr::V4(address) => ip.extend(attribute(v4, &address.octets())),
-            IpAddr::V6(address) => ip.extend(attribute(v6, &address.octets())),
+/// Append the attributes of a tuple to `buffer`.
+fn push_tuple(buffer: &mut Vec<u8>, tuple: &Tuple) {
+    push_nested(buffer, CTA_TUPLE_IP, |buffer| {
+        for (address, (v4, v6)) in [
+            (tuple.source.0, (CTA_IP_V4_SRC, CTA_IP_V6_SRC)),
+            (tuple.destination.0, (CTA_IP_V4_DST, CTA_IP_V6_DST)),
+        ] {
+            match address {
+                IpAddr::V4(address) => push_attribute(buffer, v4, &address.octets()),
+                IpAddr::V6(address) => push_attribute(buffer, v6, &address.octets()),
+            }
         }
-    }
-    let mut proto = attribute(CTA_PROTO_NUM, &[tuple.protocol]);
-    proto.extend(attribute(CTA_PROTO_SRC_PORT, &tuple.source.1.to_be_bytes()));
-    proto.extend(attribute(
-        CTA_PROTO_DST_PORT,
-        &tuple.destination.1.to_be_bytes(),
-    ));
-    let mut out = attribute(CTA_TUPLE_IP | NLA_F_NESTED, &ip);
-    out.extend(attribute(CTA_TUPLE_PROTO | NLA_F_NESTED, &proto));
-    out
+    });
+    push_nested(buffer, CTA_TUPLE_PROTO, |buffer| {
+        push_attribute(buffer, CTA_PROTO_NUM, &[tuple.protocol]);
+        push_attribute(buffer, CTA_PROTO_SRC_PORT, &tuple.source.1.to_be_bytes());
+        push_attribute(
+            buffer,
+            CTA_PROTO_DST_PORT,
+            &tuple.destination.1.to_be_bytes(),
+        );
+    });
 }
 
 /// `struct nfgenmsg`: family, version 0, resource ID 0.
-fn nfgenmsg(family: u8) -> Vec<u8> {
-    vec![family, 0, 0, 0]
+const fn nfgenmsg(family: u8) -> [u8; 4] {
+    [family, 0, 0, 0]
 }
 
 /// A tracked connection from the body of an `IPCTNL_MSG_CT_NEW` message.
@@ -286,6 +311,7 @@ fn addresses(tuple: &[u8]) -> Option<(IpAddr, IpAddr)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nfnetlink::attribute;
 
     fn tuple(source: [u8; 4], destination: [u8; 4]) -> Vec<u8> {
         let mut ip = attribute(CTA_IP_V4_SRC, &source);
@@ -302,7 +328,7 @@ mod tests {
     #[test]
     fn parses_tracked_connections() {
         let original = tuple([172, 18, 0, 3], [198, 51, 100, 4]);
-        let mut body = nfgenmsg(AF_INET);
+        let mut body = nfgenmsg(AF_INET).to_vec();
         body.extend(attribute(CTA_TUPLE_ORIG | NLA_F_NESTED, &original));
         body.extend(attribute(
             CTA_TUPLE_REPLY | NLA_F_NESTED,
@@ -371,7 +397,9 @@ mod tests {
             source: (ip("172.18.0.3"), 40312),
             destination: (ip("198.51.100.1"), 443),
         };
-        assert_eq!(super::tuple(&encode_tuple(&original)), Some(original));
+        let mut encoded = Vec::new();
+        push_tuple(&mut encoded, &original);
+        assert_eq!(super::tuple(&encoded), Some(original));
     }
 
     #[test]

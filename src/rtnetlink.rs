@@ -21,7 +21,7 @@ use tracing::debug;
 use crate::model::{BridgePort, ContainerId, MacAddress, RuntimeState};
 
 use crate::nfnetlink::{
-    NLM_F_REQUEST, NLMSG_ERROR, NLMSG_HDRLEN, ack_error, align4, attribute, attributes, messages,
+    NLM_F_REQUEST, NLMSG_ERROR, ack_error, attributes, messages, push_attribute,
 };
 
 const NLMSG_DONE: u16 = 3;
@@ -70,9 +70,11 @@ pub struct Link {
 }
 
 /// A netlink socket for requests and dumps: `NETLINK_ROUTE` here, `NETLINK_NETFILTER` for
-/// connection tracking.
+/// connection tracking. The buffers of requests and answers are reused from one to the
+/// next.
 pub struct RouteSocket {
     socket: Socket,
+    request: Vec<u8>,
     buffer: Vec<u8>,
     sequence: u32,
 }
@@ -88,6 +90,7 @@ impl RouteSocket {
         socket.connect(&SocketAddr::new(0, 0))?;
         Ok(Self {
             socket,
+            request: Vec::with_capacity(64),
             buffer: Vec::with_capacity(1 << 16),
             sequence: 0,
         })
@@ -99,7 +102,7 @@ impl RouteSocket {
         self.exchange(
             RTM_GETLINK,
             NLM_F_DUMP,
-            &[0; IFINFOMSG_LEN],
+            |request| request.extend_from_slice(&[0; IFINFOMSG_LEN]),
             |message_type, body| {
                 if message_type == RTM_NEWLINK {
                     links.extend(parse_link(body));
@@ -113,19 +116,26 @@ impl RouteSocket {
     /// The interface with `index`, in the namespace with ID `namespace` (as this namespace
     /// knows it) or in this one. `None` when there is no such interface.
     pub fn link(&mut self, index: u32, namespace: Option<i32>) -> io::Result<Option<Link>> {
-        let mut request = vec![0; IFINFOMSG_LEN];
-        request.splice(4..8, index.to_ne_bytes());
-        if let Some(namespace) = namespace {
-            request.extend(attribute(IFLA_TARGET_NETNSID, &namespace.to_ne_bytes()));
-        }
         let mut link = None;
-        let result = self.exchange(RTM_GETLINK, 0, &request, |message_type, body| {
-            if message_type == RTM_NEWLINK {
-                link = parse_link(body);
-                return true;
-            }
-            false
-        });
+        let result = self.exchange(
+            RTM_GETLINK,
+            0,
+            |request| {
+                request.extend_from_slice(&[0; 4]);
+                request.extend_from_slice(&index.to_ne_bytes());
+                request.extend_from_slice(&[0; IFINFOMSG_LEN - 8]);
+                if let Some(namespace) = namespace {
+                    push_attribute(request, IFLA_TARGET_NETNSID, &namespace.to_ne_bytes());
+                }
+            },
+            |message_type, body| {
+                if message_type == RTM_NEWLINK {
+                    link = parse_link(body);
+                    return true;
+                }
+                false
+            },
+        );
         match result {
             Err(error) if error.raw_os_error() == Some(ENODEV) => Ok(None),
             Err(error) => Err(error),
@@ -137,17 +147,22 @@ impl RouteSocket {
     /// a socket opened with `open_strict`: without strict checking, the kernel ignores the
     /// target namespace of a dump and answers for this one.
     pub fn ipv4_addresses(&mut self, namespace: i32, index: u32) -> io::Result<Vec<Ipv4Addr>> {
-        let mut request = vec![AF_INET];
-        request.extend([0; 3]);
-        request.extend(index.to_ne_bytes());
-        request.extend(attribute(IFA_TARGET_NETNSID, &namespace.to_ne_bytes()));
         let mut addresses = Vec::new();
-        self.exchange(RTM_GETADDR, NLM_F_DUMP, &request, |message_type, body| {
-            if message_type == RTM_NEWADDR {
-                addresses.extend(parse_ipv4_address(body, index));
-            }
-            false
-        })?;
+        self.exchange(
+            RTM_GETADDR,
+            NLM_F_DUMP,
+            |request| {
+                request.extend_from_slice(&[AF_INET, 0, 0, 0]);
+                request.extend_from_slice(&index.to_ne_bytes());
+                push_attribute(request, IFA_TARGET_NETNSID, &namespace.to_ne_bytes());
+            },
+            |message_type, body| {
+                if message_type == RTM_NEWADDR {
+                    addresses.extend(parse_ipv4_address(body, index));
+                }
+                false
+            },
+        )?;
         Ok(addresses)
     }
 
@@ -162,40 +177,51 @@ impl RouteSocket {
     pub fn namespace_id(&mut self, path: &Path) -> io::Result<Option<i32>> {
         let namespace = File::open(path)?;
         let fd = u32::try_from(namespace.as_raw_fd()).map_err(io::Error::other)?;
-        let mut request = vec![0; RTGENMSG_LEN];
-        request.extend(attribute(NETNSA_FD, &fd.to_ne_bytes()));
         let mut id = None;
-        self.exchange(RTM_GETNSID, 0, &request, |message_type, body| {
-            if message_type == RTM_NEWNSID {
-                id = parse_namespace_id(body);
-                return true;
-            }
-            false
-        })?;
+        self.exchange(
+            RTM_GETNSID,
+            0,
+            |request| {
+                request.extend_from_slice(&[0; RTGENMSG_LEN]);
+                push_attribute(request, NETNSA_FD, &fd.to_ne_bytes());
+            },
+            |message_type, body| {
+                if message_type == RTM_NEWNSID {
+                    id = parse_namespace_id(body);
+                    return true;
+                }
+                false
+            },
+        )?;
         // The fd must stay open until the kernel has answered.
         drop(namespace);
         Ok(id.filter(|id| *id >= 0))
     }
 
-    /// Send a request and pass every answer to `handle` until it returns true, the dump
-    /// ends, or the kernel reports an error.
+    /// Send a request whose body `body` writes, and pass every answer to `handle` until it
+    /// returns true, the dump ends, or the kernel reports an error.
     pub fn exchange(
         &mut self,
         message_type: u16,
         flags: u16,
-        body: &[u8],
+        body: impl FnOnce(&mut Vec<u8>),
         mut handle: impl FnMut(u16, &[u8]) -> bool,
     ) -> io::Result<()> {
         self.sequence = self.sequence.wrapping_add(1);
-        let length = NLMSG_HDRLEN + body.len();
-        let mut message = Vec::with_capacity(align4(length));
-        message.extend_from_slice(&u32::try_from(length).unwrap_or(u32::MAX).to_ne_bytes());
-        message.extend_from_slice(&message_type.to_ne_bytes());
-        message.extend_from_slice(&(NLM_F_REQUEST | flags).to_ne_bytes());
-        message.extend_from_slice(&self.sequence.to_ne_bytes());
-        message.extend_from_slice(&0_u32.to_ne_bytes());
-        message.extend_from_slice(body);
-        self.socket.send(&message, 0)?;
+        let request = &mut self.request;
+        request.clear();
+        // The length, once the body is written.
+        request.extend_from_slice(&[0; 4]);
+        request.extend_from_slice(&message_type.to_ne_bytes());
+        request.extend_from_slice(&(NLM_F_REQUEST | flags).to_ne_bytes());
+        request.extend_from_slice(&self.sequence.to_ne_bytes());
+        request.extend_from_slice(&0_u32.to_ne_bytes());
+        body(request);
+        let length = u32::try_from(request.len()).unwrap_or(u32::MAX);
+        if let Some(field) = request.get_mut(..4) {
+            field.copy_from_slice(&length.to_ne_bytes());
+        }
+        self.socket.send(request, 0)?;
         loop {
             self.buffer.clear();
             self.socket.recv(&mut self.buffer, 0)?;
@@ -481,6 +507,7 @@ fn ne_u32(value: &[u8]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nfnetlink::{NLMSG_HDRLEN, align4, attribute};
 
     mod ports {
         use super::super::*;
