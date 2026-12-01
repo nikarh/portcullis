@@ -320,12 +320,27 @@ const SYNC_ATTEMPTS: usize = 3;
 /// The host's interfaces, kept as the kernel has them from its reports of their changes
 /// (`RTNLGRP_LINK`), read without waiting, rather than listed on every update. They are
 /// listed again (a dump) at first, when reports were lost (`ENOBUFS`), and when asked to.
-pub struct LinkTable {
-    changes: Socket,
+pub struct LinkTable<R = Socket> {
+    changes: R,
     buffer: Vec<u8>,
     links: BTreeMap<u32, Link>,
     /// The table is what the kernel has, but for the reports not read yet.
     synced: bool,
+}
+
+/// Where reports of interface changes are read from: the kernel (a socket in
+/// `RTNLGRP_LINK`, read without waiting), or a test.
+pub trait Reports {
+    /// Read what came in into `buffer`; with `peek`, leave it to be read again. Fails with
+    /// `WouldBlock` when nothing did, and `ENOBUFS` when reports were lost.
+    fn read(&mut self, buffer: &mut Vec<u8>, peek: bool) -> io::Result<()>;
+}
+
+impl Reports for Socket {
+    fn read(&mut self, buffer: &mut Vec<u8>, peek: bool) -> io::Result<()> {
+        self.recv(buffer, if peek { MSG_PEEK } else { 0 })
+            .map(|_| ())
+    }
 }
 
 impl LinkTable {
@@ -334,12 +349,18 @@ impl LinkTable {
         changes.bind_auto()?;
         changes.add_membership(RTNLGRP_LINK)?;
         changes.set_non_blocking(true)?;
-        Ok(Self {
+        Ok(Self::new(changes))
+    }
+}
+
+impl<R: Reports> LinkTable<R> {
+    fn new(changes: R) -> Self {
+        Self {
             changes,
             buffer: Vec::with_capacity(1 << 16),
             links: BTreeMap::new(),
             synced: false,
-        })
+        }
     }
 
     /// The interfaces, by index, as of the last refresh.
@@ -354,8 +375,11 @@ impl LinkTable {
     }
 
     /// Take in the reports of changes since the last refresh, or list the interfaces with
-    /// `socket` when the table isn't in sync.
-    pub fn refresh(&mut self, socket: &mut RouteSocket) -> io::Result<()> {
+    /// `list` when the table isn't in sync.
+    pub fn refresh(
+        &mut self,
+        mut list: impl FnMut(&mut BTreeMap<u32, Link>) -> io::Result<()>,
+    ) -> io::Result<()> {
         if self.synced {
             match self.read_changes(true) {
                 Ok(()) => return Ok(()),
@@ -372,15 +396,18 @@ impl LinkTable {
         // found: the listing is only taken when no change came in while it ran.
         for _ in 0..SYNC_ATTEMPTS {
             self.read_changes(false)?;
-            socket.links(&mut self.links)?;
+            list(&mut self.links)?;
             if !self.changes_pending()? {
                 self.synced = true;
                 return Ok(());
             }
         }
-        // Changes keep coming: take their reports in, and list again next time.
-        self.read_changes(true)?;
-        Ok(())
+        // Changes keep coming: take in their reports, on top of the last listing, and list
+        // again next time. Reports lost meanwhile change nothing about that.
+        match self.read_changes(true) {
+            Err(error) if is_overrun(&error) => Ok(()),
+            result => result,
+        }
     }
 
     /// Read the reports that came in, and take them in if `apply`. Lost reports are an
@@ -388,8 +415,8 @@ impl LinkTable {
     fn read_changes(&mut self, apply: bool) -> io::Result<()> {
         loop {
             self.buffer.clear();
-            match self.changes.recv(&mut self.buffer, 0) {
-                Ok(_) => {
+            match self.changes.read(&mut self.buffer, false) {
+                Ok(()) => {
                     if apply {
                         for message in messages(&self.buffer) {
                             apply_change(&mut self.links, message.message_type, message.body);
@@ -406,8 +433,8 @@ impl LinkTable {
     /// Whether reports came in (or were lost), without reading them.
     fn changes_pending(&mut self) -> io::Result<bool> {
         self.buffer.clear();
-        match self.changes.recv(&mut self.buffer, MSG_PEEK) {
-            Ok(_) => Ok(true),
+        match self.changes.read(&mut self.buffer, true) {
+            Ok(()) => Ok(true),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
             Err(error) if is_overrun(&error) => Ok(true),
             Err(error) => Err(error),
@@ -431,6 +458,18 @@ fn apply_change(links: &mut BTreeMap<u32, Link>, message_type: u16, body: &[u8])
             let link = links.entry(index).or_default();
             if !parse_link_into(body, link) {
                 links.remove(&index);
+                return;
+            }
+            // Its peer is here, as an interface comes back to this namespace (as Docker takes
+            // a stopping container's interface back): the veth that was its peer has its peer
+            // here again, which the kernel reports nothing about either.
+            if let (None, Some(peer)) = (link.peer_namespace, link.peer_index)
+                && peer != index
+                && let Some(veth) = links.get_mut(&peer)
+                && veth.peer_namespace.is_some()
+            {
+                veth.peer_namespace = None;
+                veth.peer_index = Some(index);
             }
         }
         RTM_DELLINK => {
@@ -561,7 +600,8 @@ impl PortFinder {
 
     /// Bring the host's interfaces up to date, see [`LinkTable::refresh`].
     pub fn refresh(&mut self) -> io::Result<()> {
-        self.table.refresh(&mut self.socket)
+        let socket = &mut self.socket;
+        self.table.refresh(|links| socket.links(links))
     }
 
     /// The interface with `index`, as of the last refresh.
@@ -1162,12 +1202,189 @@ mod tests {
             links.get(&10).map(|link| link.peer_namespace),
             Some(Some(2))
         );
+        // The peer comes back (as Docker takes a stopping container's interface back), as
+        // index 12 here: only it is reported, naming the veth as its peer.
+        apply_change(
+            &mut links,
+            RTM_NEWLINK,
+            &report(
+                AF_UNSPEC,
+                12,
+                &[(IFLA_IFNAME, b"eth0\0"), (IFLA_LINK, &10_u32.to_ne_bytes())],
+            ),
+        );
+        let veth = links.get(&10).expect("veth");
+        assert_eq!((veth.peer_namespace, veth.peer_index), (None, Some(12)));
+        apply_change(&mut links, RTM_DELLINK, &report(AF_UNSPEC, 12, &[]));
+        apply_change(&mut links, RTM_NEWLINK, &port(Some(3), Some((2, 4))));
         // Leaving the bridge is reported in the bridge family as a deletion: still there.
         apply_change(&mut links, RTM_DELLINK, &report(AF_BRIDGE, 10, &[]));
         assert!(links.contains_key(&10));
         // Gone.
         apply_change(&mut links, RTM_DELLINK, &port(Some(3), Some((2, 4))));
         assert!(links.is_empty());
+    }
+
+    /// Reports a test hands out one by one; nothing (`WouldBlock`) once they're out. Shared,
+    /// so a listing can make reports come in, as the kernel does while it runs.
+    #[derive(Clone, Default)]
+    struct Scripted(std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<Option<Vec<u8>>>>>);
+
+    impl Scripted {
+        fn push(&self, report: Vec<u8>) {
+            self.0.borrow_mut().push_back(Some(report));
+        }
+
+        /// The kernel dropped reports (`ENOBUFS`).
+        fn lose(&self) {
+            self.0.borrow_mut().push_back(None);
+        }
+    }
+
+    impl Reports for Scripted {
+        fn read(&mut self, buffer: &mut Vec<u8>, peek: bool) -> io::Result<()> {
+            let mut queue = self.0.borrow_mut();
+            let next = if peek {
+                queue.front().cloned()
+            } else {
+                queue.pop_front()
+            };
+            match next {
+                Some(Some(report)) => {
+                    buffer.extend(report);
+                    Ok(())
+                }
+                Some(None) => Err(io::Error::from_raw_os_error(105)),
+                None => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            }
+        }
+    }
+
+    /// A message reporting interface `index` (named after it), as the kernel sends it.
+    fn up(index: u32) -> Vec<u8> {
+        let mut body = vec![0_u8; IFINFOMSG_LEN];
+        body.splice(4..8, index.to_ne_bytes());
+        body.extend(attribute(IFLA_IFNAME, format!("if{index}\0").as_bytes()));
+        let mut message = Vec::new();
+        let length = u32::try_from(NLMSG_HDRLEN + body.len()).expect("length");
+        message.extend(length.to_ne_bytes());
+        message.extend(RTM_NEWLINK.to_ne_bytes());
+        message.extend([0; 10]);
+        message.extend(body);
+        message.resize(align4(message.len()), 0);
+        message
+    }
+
+    /// A listing of interfaces with `indexes`, counting how often it runs, and running
+    /// `meanwhile` (with the count) as it does.
+    fn listing<'a>(
+        indexes: &'a [u32],
+        count: &'a std::cell::Cell<usize>,
+        mut meanwhile: impl FnMut(usize) + 'a,
+    ) -> impl FnMut(&mut BTreeMap<u32, Link>) -> io::Result<()> + 'a {
+        move |links| {
+            count.set(count.get() + 1);
+            meanwhile(count.get());
+            links.clear();
+            for &index in indexes {
+                links.insert(
+                    index,
+                    Link {
+                        index,
+                        ..Link::default()
+                    },
+                );
+            }
+            Ok(())
+        }
+    }
+
+    fn indexes<R: Reports>(table: &LinkTable<R>) -> Vec<u32> {
+        table.links().keys().copied().collect()
+    }
+
+    #[test]
+    fn lists_the_interfaces_only_when_their_reports_dont_tell_them() {
+        let reports = Scripted::default();
+        let mut table = LinkTable::new(reports.clone());
+        let listed = std::cell::Cell::new(0);
+        // At first: listed.
+        table
+            .refresh(listing(&[1], &listed, |_| {}))
+            .expect("refresh");
+        assert_eq!((indexes(&table), listed.get()), (vec![1], 1));
+        // Then from the reports, without listing.
+        reports.push(up(2));
+        table
+            .refresh(listing(&[], &listed, |_| {}))
+            .expect("refresh");
+        table
+            .refresh(listing(&[], &listed, |_| {}))
+            .expect("refresh");
+        assert_eq!((indexes(&table), listed.get()), (vec![1, 2], 1));
+        // Reports lost: listed again.
+        reports.lose();
+        table
+            .refresh(listing(&[1, 2, 3], &listed, |_| {}))
+            .expect("refresh");
+        assert_eq!((indexes(&table), listed.get()), (vec![1, 2, 3], 2));
+        // Asked to (the rules missed a port): listed again.
+        table.resync();
+        table
+            .refresh(listing(&[1, 3], &listed, |_| {}))
+            .expect("refresh");
+        assert_eq!((indexes(&table), listed.get()), (vec![1, 3], 3));
+        assert!(table.synced);
+    }
+
+    #[test]
+    fn lists_again_while_changes_come_in_during_the_listing() {
+        let reports = Scripted::default();
+        let mut table = LinkTable::new(reports.clone());
+        let listed = std::cell::Cell::new(0);
+        // The first listing sees a change come in: it may tell less than the change, so
+        // the interfaces are listed again, and the second listing is taken.
+        let during = reports.clone();
+        table
+            .refresh(listing(&[1, 5], &listed, move |count| {
+                if count == 1 {
+                    during.push(up(5));
+                }
+            }))
+            .expect("refresh");
+        assert_eq!((indexes(&table), listed.get()), (vec![1, 5], 2));
+        assert!(table.synced);
+    }
+
+    #[test]
+    fn takes_the_last_listing_when_changes_keep_coming() {
+        let reports = Scripted::default();
+        let mut table = LinkTable::new(reports.clone());
+        let listed = std::cell::Cell::new(0);
+        // Every listing sees a change come in; after the last one, reports are lost too.
+        let during = reports.clone();
+        table
+            .refresh(listing(&[1], &listed, move |count| {
+                during.push(up(10 + u32::try_from(count).expect("count")));
+                if count == SYNC_ATTEMPTS {
+                    during.lose();
+                }
+            }))
+            .expect("lost reports after the last listing aren't an error");
+        assert_eq!(listed.get(), SYNC_ATTEMPTS);
+        // The last listing, with the reports that came in after it on top...
+        assert!(indexes(&table).contains(&1));
+        assert!(indexes(&table).contains(&(10 + u32::try_from(SYNC_ATTEMPTS).expect("n"))));
+        // ...and listed again next time.
+        assert!(!table.synced);
+        table
+            .refresh(listing(&[1], &listed, |_| {}))
+            .expect("refresh");
+        assert_eq!(
+            (indexes(&table), listed.get()),
+            (vec![1], SYNC_ATTEMPTS + 1)
+        );
+        assert!(table.synced);
     }
 
     #[test]
