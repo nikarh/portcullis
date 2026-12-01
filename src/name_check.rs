@@ -1087,6 +1087,8 @@ impl<S: Sets, T: Tracking> Checker<S, T> {
             ipv6_network: false,
             domains: None,
             names: Arc::from([]),
+            // Not a source of any plan.
+            position: usize::MAX,
         };
         self.report(key, &source, name, detail, out);
     }

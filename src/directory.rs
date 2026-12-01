@@ -41,6 +41,8 @@ pub struct SourceInfo {
     pub domains: Option<Vec<NamePattern>>,
     /// The container's `host:` rules, whose connections have to ask for their names.
     pub names: Arc<[NameRule]>,
+    /// Where the source is among the sources of the plan it is of.
+    pub position: usize,
 }
 
 /// A `host:` rule: connections for `service` to the addresses of the hostname set `set`
@@ -76,7 +78,7 @@ impl Sources {
             .map(|bridge| bridge.network.as_str())
             .collect();
         let mut sources = Self::default();
-        for source in &plan.sources {
+        for (position, source) in plan.sources.iter().enumerate() {
             let info = Arc::new(SourceInfo {
                 container: source.container.to_string(),
                 network: source.network.clone(),
@@ -87,6 +89,7 @@ impl Sources {
                 ipv6_network: ipv6_networks.contains(source.network.as_str()),
                 domains: source.domains.clone(),
                 names: name_rules(plan, source),
+                position,
             });
             if let Some(mac) = source.mac {
                 sources
@@ -288,10 +291,13 @@ impl Directory {
     #[must_use]
     pub fn rule_hosts(&self, source: IpAddr) -> Vec<(String, Duration)> {
         let snapshot = self.read();
-        let Some(plan) = snapshot.plan.as_deref() else {
+        let (Some(plan), Some(info)) = (
+            snapshot.plan.as_deref(),
+            snapshot.sources.sources.get(&source),
+        ) else {
             return Vec::new();
         };
-        let Some(source) = plan.sources.iter().find(|known| known.address == source) else {
+        let Some(source) = plan.sources.get(info.position) else {
             return Vec::new();
         };
         let mut hosts: Vec<(String, Duration)> = plan
@@ -488,6 +494,23 @@ mod tests {
         let directory = Directory::default();
         directory.update(&std::sync::Arc::new(plan.clone()));
         directory
+    }
+
+    #[test]
+    fn tells_the_hostnames_of_a_sources_rules() {
+        let plan = std::sync::Arc::new(Plan::build(
+            &test_support::hostname_state(),
+            &mut MockResolver::default(),
+            &[],
+            false,
+        ));
+        let directory = Directory::default();
+        directory.update(&plan);
+        assert_eq!(
+            directory.rule_hosts(ip("172.18.0.2")),
+            [(test_support::HOST.to_string(), test_support::HOLD)]
+        );
+        assert_eq!(directory.rule_hosts(ip("172.18.0.9")), []);
     }
 
     #[test]
