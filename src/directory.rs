@@ -59,6 +59,8 @@ pub struct NameRule {
 /// built once for the plan and shared by its lookups.
 #[derive(Debug, Default)]
 struct Sources {
+    /// The plan they are of, when `expect` found them for it.
+    plan: Option<Arc<Plan>>,
     sources: HashMap<IpAddr, Arc<SourceInfo>>,
     by_mac: HashMap<MacAddress, (IpAddr, Arc<SourceInfo>)>,
     /// Interface index of a bridge port to the container behind it.
@@ -101,22 +103,15 @@ impl Sources {
         sources
     }
 
-    /// Whether these are the sources of `plan`, as `of` found them.
-    fn are_of(&self, plan: &Plan) -> bool {
-        self.sources.len() == plan.sources.len()
-            && plan.sources.iter().all(|source| {
-                self.sources.get(&source.address).is_some_and(|info| {
-                    info.container == source.container.as_str()
-                        && info.network == source.network
-                        && info.mac == source.mac
-                        && info.port == source.port.map(|port| port.index)
-                })
-            })
+    /// Whether these are the sources of `plan`: found for that very plan.
+    fn are_of(&self, plan: &Arc<Plan>) -> bool {
+        self.plan.as_ref().is_some_and(|of| Arc::ptr_eq(of, plan))
     }
 
     /// The same sources, sharing what is known about each.
     fn share(&self) -> Self {
         Self {
+            plan: None,
             sources: self.sources.clone(),
             by_mac: self.by_mac.clone(),
             by_port: self.by_port.clone(),
@@ -152,8 +147,11 @@ impl Directory {
     /// Attribute what the sources of `plan` send by their port and MAC from now on,
     /// before its rules are applied: the kernel logs packets of the new rules as soon as
     /// they are in place, before `update`. The packet hold still waits for `update`.
-    pub fn expect(&self, plan: &Plan) {
-        let incoming = Sources::of(plan);
+    pub fn expect(&self, plan: &Arc<Plan>) {
+        let incoming = Sources {
+            plan: Some(Arc::clone(plan)),
+            ..Sources::of(plan)
+        };
         *self
             .incoming
             .write()
@@ -161,7 +159,7 @@ impl Directory {
     }
 
     /// Take over the containers, bridges and hostname sets of the applied plan, and what
-    /// `expect` found about its sources (found again if `expect` had another plan).
+    /// `expect` found about its sources (found again if `expect` was given another plan).
     pub fn update(&self, plan: &Arc<Plan>) {
         let sources = {
             let incoming = self.incoming();
@@ -384,7 +382,7 @@ impl Directory {
     }
 }
 
-/// The name of the network interface with this index.
+/// The `host:` rules of `source` whose connections have to ask for their names.
 fn name_rules(plan: &Plan, source: &crate::firewall::Source) -> Arc<[NameRule]> {
     let prefix = if source.address.is_ipv4() {
         SET_PREFIX_V4
@@ -412,6 +410,7 @@ fn name_rules(plan: &Plan, source: &crate::firewall::Source) -> Arc<[NameRule]> 
         .collect()
 }
 
+/// The name of the network interface with this index.
 fn interface_name(index: u32) -> Option<String> {
     fs::read_dir("/sys/class/net")
         .ok()?
@@ -510,7 +509,7 @@ mod tests {
         let (_, by_mac) = directory.by_mac(mac).expect("by MAC");
         assert!(std::sync::Arc::ptr_eq(&by_mac, &web));
         // What it expected for another plan isn't taken.
-        directory.expect(&Plan::default());
+        directory.expect(&std::sync::Arc::default());
         directory.update(&plan);
         let again = directory.source(ip("172.18.0.2")).expect("web");
         assert!(!std::sync::Arc::ptr_eq(&again, &web));
@@ -539,6 +538,7 @@ mod tests {
             &[],
             false,
         );
+        let plan = std::sync::Arc::new(plan);
         let mac = test_support::mac_of("172.18.0.2").expect("mac");
         directory.expect(&plan);
         // Attributed by MAC, but not a known source for the packet hold yet.
@@ -555,7 +555,7 @@ mod tests {
                 .map(|info| info.container.clone()),
             Some("web".to_string())
         );
-        directory.update(&std::sync::Arc::new(plan.clone()));
+        directory.update(&plan);
         assert!(directory.source(ip("172.18.0.2")).is_some());
         // An update without it forgets it, expected or not.
         directory.expect(&plan);

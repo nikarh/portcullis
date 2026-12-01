@@ -549,7 +549,7 @@ where
         hosts: &mut Hosts,
         host_resolvers: &[IpAddr],
         monitor_all: bool,
-        before: impl FnOnce(&Plan),
+        before: impl FnOnce(&Arc<Plan>),
         in_place: impl FnOnce(&Arc<Plan>),
     ) -> Result<Update, FirewallError>
     where
