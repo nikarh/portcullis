@@ -630,6 +630,29 @@ mod tests {
         fs::create_dir_all(root.join("docker").join("c".repeat(64))).expect("dirs");
         scopes.refresh();
         assert_eq!(ids(&scopes), ["b", "c"]);
+        // Reports lost (as after `IN_Q_OVERFLOW`): listed again.
+        fs::create_dir(
+            root.join("system.slice")
+                .join(format!("docker-{}.scope", "d".repeat(64))),
+        )
+        .expect("dir");
+        scopes.scopes.clear();
+        scopes.synced = false;
+        scopes.refresh();
+        assert_eq!(ids(&scopes), ["b", "c", "d"]);
+        // The watched parent goes away (`IN_IGNORED`): from then on it is listed every time,
+        // also once it is back.
+        fs::remove_dir_all(root.join("system.slice")).expect("rmdir");
+        scopes.refresh();
+        assert_eq!(scopes.watched.len(), 0);
+        assert_eq!(ids(&scopes), ["c"]);
+        fs::create_dir_all(
+            root.join("system.slice")
+                .join(format!("docker-{}.scope", "e".repeat(64))),
+        )
+        .expect("dirs");
+        scopes.refresh();
+        assert_eq!(ids(&scopes), ["c", "e"]);
         let _ = fs::remove_dir_all(&root);
     }
 

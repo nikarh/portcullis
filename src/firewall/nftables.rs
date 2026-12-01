@@ -3747,6 +3747,114 @@ mod tests {
         state
     }
 
+    /// Set elements kept from update to update (`SetElements::update`) are those built from
+    /// scratch for each plan, and the changes each update writes take the sets from what the
+    /// last one wrote to them: over random steps of containers coming and going, ports
+    /// becoming known, monitor mode, limits and quarantine.
+    #[test]
+    fn keeps_set_elements_as_they_would_be_from_scratch() {
+        use crate::model::{BridgePort, ConnectionLimit, RuntimeStateAction};
+        let options = Options {
+            connection_limit: Some(100),
+            dns_query_queue: Some(9),
+            ..OPTIONS
+        };
+        let all = latency_state(40);
+        let ids: Vec<_> = all.containers().keys().cloned().collect();
+        let ports: HashMap<IpAddr, BridgePort> = all
+            .containers()
+            .values()
+            .flat_map(|container| &container.attachments)
+            .filter_map(|attachment| match all.port(attachment.ip_address) {
+                crate::model::PortState::Known(port) => Some((attachment.ip_address, port.clone())),
+                _ => None,
+            })
+            .collect();
+        let mut random = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |below: usize| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            usize::try_from(random % below as u64).expect("below")
+        };
+        let mut state = all.clone();
+        let mut monitor_all = false;
+        let mut slots = Slots::default();
+        let mut kept = SetElements::default();
+        // What the sets hold, as the changes written leave them.
+        let mut sets: BTreeMap<ElementSet, BTreeSet<Element>> = BTreeMap::new();
+        for step in 0..400 {
+            let id = &ids[next(ids.len())];
+            match next(6) {
+                0 => {
+                    state.apply_action(RuntimeStateAction::RemoveContainer {
+                        container_id: id.clone(),
+                    });
+                }
+                1 => {
+                    if let Some(container) = all.containers().get(id) {
+                        let mut container = container.clone();
+                        container.policy.connection_limit = match next(3) {
+                            0 => ConnectionLimit::Default,
+                            1 => ConnectionLimit::Unlimited,
+                            _ => ConnectionLimit::At(50 + u32::try_from(next(2)).expect("n")),
+                        };
+                        container.policy.new_connection_rate = (next(2) == 0).then_some(20);
+                        if next(2) == 0 {
+                            container.policy.domains = Some(Vec::new());
+                        }
+                        state.apply_action(RuntimeStateAction::CreateContainer {
+                            container: Box::new(container),
+                        });
+                    }
+                }
+                2 => {
+                    let known = ports
+                        .iter()
+                        .filter(|_| next(4) != 0)
+                        .map(|(address, port)| (*address, port.clone()))
+                        .collect();
+                    state.set_ports(known, HashSet::new());
+                }
+                3 => monitor_all = !monitor_all,
+                4 => {
+                    state.quarantine(id);
+                }
+                _ => {}
+            }
+            let plan = Plan::build(&state, &mut MockResolver::default(), &[], monitor_all);
+            slots = Slots::assign(&plan, &slots);
+            let slot_of: Vec<usize> = plan.sources.iter().map(|source| slots.of(source)).collect();
+            let changes = kept.update(&plan, options, &slot_of);
+            for (set, elements) in &changes {
+                let held = sets.entry(*set).or_default();
+                for (element, added) in elements {
+                    if *added {
+                        assert!(
+                            held.insert(*element),
+                            "step {step}: added twice: {element:?}"
+                        );
+                    } else {
+                        assert!(
+                            held.remove(element),
+                            "step {step}: deleted, absent: {element:?}"
+                        );
+                    }
+                }
+            }
+            sets.retain(|_, held| !held.is_empty());
+            let mut scratch = SetElements::default();
+            scratch.update(&plan, options, &slot_of);
+            assert_eq!(kept.counts, scratch.counts, "step {step}");
+            let counted: BTreeMap<ElementSet, BTreeSet<Element>> = kept
+                .counts
+                .iter()
+                .map(|(set, elements)| (*set, elements.keys().copied().collect()))
+                .collect();
+            assert_eq!(sets, counted, "step {step}");
+        }
+    }
+
     /// How long planning, and planning and rendering, an update that adds a container to
     /// `count` take. `cargo test --release measure_ -- --ignored --nocapture`.
     #[test]
@@ -5506,6 +5614,70 @@ add chain bridge portcullis arp_check_monitor
                 "{kept}:\n{script}"
             );
         }
+    }
+
+    /// Packets held for an update's rules are let through (`in_place`) once the kernel took
+    /// them, and only then: never for rules refused, nor for an update that changed nothing.
+    #[test]
+    fn takes_the_rules_as_in_place_only_once_the_kernel_has_them() {
+        let firewall = NftablesFirewall::new(RecordingRunner::default(), OPTIONS);
+        let mut resolver = MockResolver::default();
+        // How many batches the kernel had taken each time `in_place` was called.
+        let calls = Mutex::new(Vec::new());
+        let apply = |state: &RuntimeState, resolver: &mut MockResolver| {
+            firewall.apply_with(
+                state,
+                resolver,
+                &[],
+                false,
+                |_| {},
+                |_| {
+                    calls
+                        .lock()
+                        .expect("lock")
+                        .push(firewall.runner.scripts.lock().expect("lock").len());
+                },
+            )
+        };
+        let state = test_support::icc_state();
+        apply(&state, &mut resolver).expect("apply");
+        assert_eq!(*calls.lock().expect("lock"), [1]);
+        // Nothing changed: nothing put in place.
+        apply(&state, &mut resolver).expect("apply");
+        assert_eq!(*calls.lock().expect("lock"), [1]);
+        // Refused: the rules in place are the earlier ones.
+        *firewall.runner.failing.lock().expect("lock") = Some("add rule".into());
+        apply(&test_support::hostname_state(), &mut resolver).expect_err("refused");
+        assert_eq!(*calls.lock().expect("lock"), [1]);
+        *firewall.runner.failing.lock().expect("lock") = None;
+        apply(&test_support::hostname_state(), &mut resolver).expect("apply");
+        assert_eq!(*calls.lock().expect("lock"), [1, 2]);
+
+        // Rules found in place that the update can't change are replaced: once, after the
+        // replacement is in.
+        let runner = RecordingRunner::with_tables(previous_run());
+        *runner.failing.lock().expect("lock") = Some("delete chain inet portcullis egress7".into());
+        let firewall = NftablesFirewall::new(runner, OPTIONS);
+        firewall.restore().expect("restore");
+        let calls = Mutex::new(Vec::new());
+        firewall
+            .apply_with(
+                &test_support::hostname_state(),
+                &mut resolver,
+                &[],
+                false,
+                |_| {},
+                |_| {
+                    calls
+                        .lock()
+                        .expect("lock")
+                        .push(firewall.runner.scripts.lock().expect("lock").clone());
+                },
+            )
+            .expect("apply");
+        let calls = calls.into_inner().expect("lock");
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].len() == 1 && calls[0][0].contains("delete table inet portcullis"));
     }
 
     #[test]
