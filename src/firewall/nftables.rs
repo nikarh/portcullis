@@ -1823,12 +1823,8 @@ impl SetElements {
                 self.sources.insert(source.address, now.clone());
             }
         }
-        if self.sources.len() > plan.sources.len()
-            || plan
-                .sources
-                .iter()
-                .any(|source| !self.sources.contains_key(&source.address))
-        {
+        // Every source of the plan is in by now: any more are gone.
+        if self.sources.len() > plan.sources.len() {
             let present: HashSet<IpAddr, FastHash> =
                 plan.sources.iter().map(|source| source.address).collect();
             let counts = &mut self.counts;
