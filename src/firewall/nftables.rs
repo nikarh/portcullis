@@ -846,6 +846,18 @@ impl Outcome {
     }
 }
 
+/// The prefix of the log statements of `verdict` for `reason`: made once for each, rather
+/// than for every rule of every update. There are a few dozen.
+fn log_prefix(verdict: char, reason: &'static str) -> &'static str {
+    static PREFIXES: LazyLock<Mutex<HashMap<(char, &'static str), &'static str>>> =
+        LazyLock::new(Mutex::default);
+    PREFIXES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry((verdict, reason))
+        .or_insert_with(|| String::leak(format!("{LOG_PREFIX}:{verdict}:{reason}")))
+}
+
 /// Recently reported flows: (source, destination, protocol, port), one set per address
 /// family and table. A flow is reported once per timeout, however many packets it sends.
 const LOGGED_SET_V4: &str = "logged4";
@@ -928,7 +940,7 @@ fn decide(out: &mut Batch, chain: Chain, head: Vec<Expr>, outcome: Outcome) {
             LogKey::Arp => (LOGGED_SET_ARP, ARP),
         };
         let log = Expr::Log {
-            prefix: Cow::Owned(format!("{LOG_PREFIX}:{verdict}:{reason}")),
+            prefix: Cow::Borrowed(log_prefix(verdict, reason)),
             group: outcome.options.log_group,
             snaplen: outcome.snaplen,
         };
