@@ -631,6 +631,9 @@ impl Applier {
                 Ok(())
             }
             Err(error) => {
+                // The rules in place are still the earlier ones: reports are attributed by
+                // them, not by the sources of the plan that wasn't put in place.
+                self.directory.forget_expected();
                 self.failures = self.failures.saturating_add(1);
                 self.bus.publish(&Event::ApplyFailed {
                     error: error.to_string(),

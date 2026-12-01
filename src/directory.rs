@@ -110,16 +110,6 @@ impl Sources {
     fn are_of(&self, plan: &Arc<Plan>) -> bool {
         self.plan.as_ref().is_some_and(|of| Arc::ptr_eq(of, plan))
     }
-
-    /// The same sources, sharing what is known about each.
-    fn share(&self) -> Self {
-        Self {
-            plan: None,
-            sources: self.sources.clone(),
-            by_mac: self.by_mac.clone(),
-            by_port: self.by_port.clone(),
-        }
-    }
 }
 
 #[derive(Debug, Default)]
@@ -164,19 +154,27 @@ impl Directory {
     /// Take over the containers, bridges and hostname sets of the applied plan, and what
     /// `expect` found about its sources (found again if `expect` was given another plan).
     pub fn update(&self, plan: &Arc<Plan>) {
-        let sources = {
-            let incoming = self.incoming();
-            if incoming.are_of(plan) {
-                incoming.share()
-            } else {
-                drop(incoming);
-                Sources::of(plan)
-            }
-        };
         let mut current = self
             .snapshot
             .write()
             .unwrap_or_else(PoisonError::into_inner);
+        // Taken out of `incoming` while the snapshot is locked: a lookup finding nothing there
+        // (they look there first) then waits for the snapshot, which has them by then.
+        let sources = {
+            let mut incoming = self
+                .incoming
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let expected = std::mem::take(&mut *incoming);
+            if expected.are_of(plan) {
+                Sources {
+                    plan: None,
+                    ..expected
+                }
+            } else {
+                Sources::of(plan)
+            }
+        };
         // Addresses get reused: forget what was observed for an address once it belongs to
         // another container, or to none.
         let reassigned: Vec<IpAddr> = current
@@ -193,10 +191,6 @@ impl Directory {
             plan: Some(Arc::clone(plan)),
         };
         drop(current);
-        *self
-            .incoming
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = Sources::default();
         if !reassigned.is_empty() {
             self.observations
                 .lock()
@@ -206,6 +200,14 @@ impl Directory {
         }
     }
 
+    /// Forget what `expect` was told: the rules it was for weren't put in place.
+    pub fn forget_expected(&self) {
+        *self
+            .incoming
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Sources::default();
+    }
+
     /// The source with `address` in the rules applied.
     #[must_use]
     pub fn source(&self, address: IpAddr) -> Option<Arc<SourceInfo>> {
@@ -213,18 +215,19 @@ impl Directory {
     }
 
     /// The container to attribute a packet from or to `address` to: a source of the rules
-    /// applied, or of those being applied (see `expect`).
+    /// being applied (see `expect`), or of those applied. Those being applied are looked at
+    /// first: `update` takes them over while the snapshot is locked.
     #[must_use]
     pub fn attributed(&self, address: IpAddr) -> Option<Arc<SourceInfo>> {
-        let known = self.source(address);
-        known.or_else(|| self.incoming().sources.get(&address).cloned())
+        let expected = self.incoming().sources.get(&address).cloned();
+        expected.or_else(|| self.source(address))
     }
 
     /// The container a MAC belongs to, with its address.
     #[must_use]
     pub fn by_mac(&self, mac: MacAddress) -> Option<(IpAddr, Arc<SourceInfo>)> {
-        let known = self.read().sources.by_mac.get(&mac).cloned();
-        known.or_else(|| self.incoming().by_mac.get(&mac).cloned())
+        let expected = self.incoming().by_mac.get(&mac).cloned();
+        expected.or_else(|| self.read().sources.by_mac.get(&mac).cloned())
     }
 
     /// One of a container's addresses, by the container's name.
@@ -242,8 +245,8 @@ impl Directory {
     /// address.
     #[must_use]
     pub fn by_port(&self, index: u32) -> Option<(IpAddr, Arc<SourceInfo>)> {
-        let known = self.read().sources.by_port.get(&index).cloned();
-        known.or_else(|| self.incoming().by_port.get(&index).cloned())
+        let expected = self.incoming().by_port.get(&index).cloned();
+        expected.or_else(|| self.read().sources.by_port.get(&index).cloned())
     }
 
     fn incoming(&self) -> std::sync::RwLockReadGuard<'_, Sources> {
@@ -494,6 +497,54 @@ mod tests {
         let directory = Directory::default();
         directory.update(&std::sync::Arc::new(plan.clone()));
         directory
+    }
+
+    #[test]
+    fn attributes_by_the_rules_being_applied_until_they_are_refused() {
+        let applied = std::sync::Arc::new(Plan::build(
+            &test_support::icc_state(),
+            &mut MockResolver::default(),
+            &[],
+            false,
+        ));
+        let directory = Directory::default();
+        directory.update(&applied);
+        // The next rules give web's address to another container.
+        let mut state = test_support::icc_state();
+        state.apply_action(crate::model::RuntimeStateAction::RemoveContainer {
+            container_id: "abc".to_string().into(),
+        });
+        test_support::add_container(
+            &mut state,
+            "new",
+            "web-2",
+            &[("net0", "172.18.0.2", &[])],
+            crate::model::ContainerPolicy::default(),
+        );
+        let next = std::sync::Arc::new(Plan::build(
+            &state,
+            &mut MockResolver::default(),
+            &[],
+            false,
+        ));
+        let container = |directory: &Directory| {
+            directory
+                .attributed(ip("172.18.0.2"))
+                .map(|info| info.container.clone())
+        };
+        directory.expect(&next);
+        assert_eq!(container(&directory).as_deref(), Some("web-2"));
+        // The packet hold still goes by the rules in place.
+        assert_eq!(
+            directory
+                .source(ip("172.18.0.2"))
+                .map(|info| info.container.clone())
+                .as_deref(),
+            Some("web")
+        );
+        // Refused: the rules in place are web's.
+        directory.forget_expected();
+        assert_eq!(container(&directory).as_deref(), Some("web"));
     }
 
     #[test]
