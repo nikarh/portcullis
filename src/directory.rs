@@ -55,19 +55,80 @@ pub struct NameRule {
     pub strictness: Option<Strictness>,
 }
 
+/// What the directory knows about each source of a plan, by address, MAC and bridge port,
+/// built once for the plan and shared by its lookups.
+#[derive(Debug, Default)]
+struct Sources {
+    sources: HashMap<IpAddr, Arc<SourceInfo>>,
+    by_mac: HashMap<MacAddress, (IpAddr, Arc<SourceInfo>)>,
+    /// Interface index of a bridge port to the container behind it.
+    by_port: HashMap<u32, (IpAddr, Arc<SourceInfo>)>,
+}
+
+impl Sources {
+    fn of(plan: &Plan) -> Self {
+        let ipv6_networks: std::collections::HashSet<&str> = plan
+            .bridges
+            .iter()
+            .filter(|bridge| bridge.ipv6)
+            .map(|bridge| bridge.network.as_str())
+            .collect();
+        let mut sources = Self::default();
+        for source in &plan.sources {
+            let info = Arc::new(SourceInfo {
+                container: source.container.to_string(),
+                network: source.network.clone(),
+                mac: source.mac,
+                port: source.port.map(|port| port.index),
+                monitor: source.monitor,
+                quarantine: source.quarantine,
+                ipv6_network: ipv6_networks.contains(source.network.as_str()),
+                domains: source.domains.clone(),
+                names: name_rules(plan, source),
+            });
+            if let Some(mac) = source.mac {
+                sources
+                    .by_mac
+                    .insert(mac, (source.address, Arc::clone(&info)));
+            }
+            if let PortState::Known(port) = info.port {
+                sources
+                    .by_port
+                    .insert(port, (source.address, Arc::clone(&info)));
+            }
+            sources.sources.insert(source.address, info);
+        }
+        sources
+    }
+
+    /// Whether these are the sources of `plan`, as `of` found them.
+    fn are_of(&self, plan: &Plan) -> bool {
+        self.sources.len() == plan.sources.len()
+            && plan.sources.iter().all(|source| {
+                self.sources.get(&source.address).is_some_and(|info| {
+                    info.container == source.container.as_str()
+                        && info.network == source.network
+                        && info.mac == source.mac
+                        && info.port == source.port.map(|port| port.index)
+                })
+            })
+    }
+
+    /// The same sources, sharing what is known about each.
+    fn share(&self) -> Self {
+        Self {
+            sources: self.sources.clone(),
+            by_mac: self.by_mac.clone(),
+            by_port: self.by_port.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Snapshot {
-    sources: HashMap<IpAddr, SourceInfo>,
-    by_mac: HashMap<MacAddress, (IpAddr, SourceInfo)>,
-    /// Interface index of a bridge port to the container behind it.
-    by_port: HashMap<u32, (IpAddr, SourceInfo)>,
-    /// Bridge name to network name.
-    bridges: HashMap<String, String>,
-    /// Gateway address (the Docker host's) to what egress events to it say.
-    gateways: HashMap<IpAddr, String>,
-    /// Hostnames of each source's `host:` rules, with the container's hold.
-    rule_hosts: HashMap<IpAddr, Vec<(String, Duration)>>,
-    host_sets: Vec<HostSet>,
+    sources: Sources,
+    /// The plan applied, for its bridges and hostname sets.
+    plan: Option<Arc<Plan>>,
 }
 
 #[derive(Debug, Default)]
@@ -76,15 +137,8 @@ pub struct Directory {
     /// The sources of a plan about to be applied, by bridge port and by MAC, from just
     /// before its rules are in place until `update`: what they report right away is
     /// attributed (see `expect`).
-    incoming: RwLock<Incoming>,
+    incoming: RwLock<Sources>,
     observations: Mutex<Observations>,
-}
-
-#[derive(Debug, Default)]
-struct Incoming {
-    sources: HashMap<IpAddr, SourceInfo>,
-    by_port: HashMap<u32, (IpAddr, SourceInfo)>,
-    by_mac: HashMap<MacAddress, (IpAddr, SourceInfo)>,
 }
 
 #[derive(Debug, Default)]
@@ -99,66 +153,25 @@ impl Directory {
     /// before its rules are applied: the kernel logs packets of the new rules as soon as
     /// they are in place, before `update`. The packet hold still waits for `update`.
     pub fn expect(&self, plan: &Plan) {
-        let mut incoming = Incoming::default();
-        for (address, info) in source_infos(plan) {
-            if let Some(mac) = info.mac {
-                incoming.by_mac.insert(mac, (address, info.clone()));
-            }
-            if let PortState::Known(port) = info.port {
-                incoming.by_port.insert(port, (address, info.clone()));
-            }
-            incoming.sources.insert(address, info);
-        }
+        let incoming = Sources::of(plan);
         *self
             .incoming
             .write()
             .unwrap_or_else(PoisonError::into_inner) = incoming;
     }
 
-    /// Take over the containers, bridges and hostname sets of the applied plan.
-    pub fn update(&self, plan: &Plan) {
-        let mut snapshot = Snapshot::default();
-        for (source, (address, info)) in plan.sources.iter().zip(source_infos(plan)) {
-            debug_assert_eq!(source.address, address);
-            if let Some(mac) = source.mac {
-                snapshot.by_mac.insert(mac, (source.address, info.clone()));
+    /// Take over the containers, bridges and hostname sets of the applied plan, and what
+    /// `expect` found about its sources (found again if `expect` had another plan).
+    pub fn update(&self, plan: &Arc<Plan>) {
+        let sources = {
+            let incoming = self.incoming();
+            if incoming.are_of(plan) {
+                incoming.share()
+            } else {
+                drop(incoming);
+                Sources::of(plan)
             }
-            if let PortState::Known(port) = info.port {
-                snapshot
-                    .by_port
-                    .insert(port, (source.address, info.clone()));
-            }
-            snapshot.sources.insert(source.address, info);
-            let mut hosts: Vec<(String, Duration)> = plan
-                .egress_rules(source)
-                .iter()
-                .filter_map(|rule| match rule {
-                    Rule::Accept {
-                        destination: Destination::Host { set, .. },
-                        ..
-                    } => plan.host_set(*set).map(|set| (set.host.clone(), set.hold)),
-                    _ => None,
-                })
-                .collect();
-            hosts.sort_unstable();
-            hosts.dedup();
-            snapshot.rule_hosts.insert(source.address, hosts);
-        }
-        snapshot.bridges = plan
-            .bridges
-            .iter()
-            .map(|bridge| (bridge.name.clone(), bridge.network.clone()))
-            .collect();
-        snapshot.gateways = plan
-            .bridges
-            .iter()
-            .filter_map(|bridge| {
-                let detail = format!("the Docker host, the gateway of {}", bridge.network);
-                Some((bridge.gateway?, detail))
-            })
-            .collect();
-        snapshot.host_sets.clone_from(&plan.host_sets);
-
+        };
         let mut current = self
             .snapshot
             .write()
@@ -167,18 +180,22 @@ impl Directory {
         // another container, or to none.
         let reassigned: Vec<IpAddr> = current
             .sources
+            .sources
             .iter()
             .filter(|(address, info)| {
-                snapshot.sources.get(address).map(|now| &now.container) != Some(&info.container)
+                sources.sources.get(address).map(|now| &now.container) != Some(&info.container)
             })
             .map(|(address, _)| *address)
             .collect();
-        *current = snapshot;
+        *current = Snapshot {
+            sources,
+            plan: Some(Arc::clone(plan)),
+        };
         drop(current);
         *self
             .incoming
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = Incoming::default();
+            .unwrap_or_else(PoisonError::into_inner) = Sources::default();
         if !reassigned.is_empty() {
             self.observations
                 .lock()
@@ -190,29 +207,30 @@ impl Directory {
 
     /// The source with `address` in the rules applied.
     #[must_use]
-    pub fn source(&self, address: IpAddr) -> Option<SourceInfo> {
-        self.read().sources.get(&address).cloned()
+    pub fn source(&self, address: IpAddr) -> Option<Arc<SourceInfo>> {
+        self.read().sources.sources.get(&address).cloned()
     }
 
     /// The container to attribute a packet from or to `address` to: a source of the rules
     /// applied, or of those being applied (see `expect`).
     #[must_use]
-    pub fn attributed(&self, address: IpAddr) -> Option<SourceInfo> {
+    pub fn attributed(&self, address: IpAddr) -> Option<Arc<SourceInfo>> {
         let known = self.source(address);
         known.or_else(|| self.incoming().sources.get(&address).cloned())
     }
 
     /// The container a MAC belongs to, with its address.
     #[must_use]
-    pub fn by_mac(&self, mac: MacAddress) -> Option<(IpAddr, SourceInfo)> {
-        let known = self.read().by_mac.get(&mac).cloned();
+    pub fn by_mac(&self, mac: MacAddress) -> Option<(IpAddr, Arc<SourceInfo>)> {
+        let known = self.read().sources.by_mac.get(&mac).cloned();
         known.or_else(|| self.incoming().by_mac.get(&mac).cloned())
     }
 
     /// One of a container's addresses, by the container's name.
     #[must_use]
-    pub fn container(&self, name: &str) -> Option<SourceInfo> {
+    pub fn container(&self, name: &str) -> Option<Arc<SourceInfo>> {
         self.read()
+            .sources
             .sources
             .values()
             .find(|info| info.container == name)
@@ -222,12 +240,12 @@ impl Directory {
     /// The container behind a bridge port, given the port's interface index, with its
     /// address.
     #[must_use]
-    pub fn by_port(&self, index: u32) -> Option<(IpAddr, SourceInfo)> {
-        let known = self.read().by_port.get(&index).cloned();
+    pub fn by_port(&self, index: u32) -> Option<(IpAddr, Arc<SourceInfo>)> {
+        let known = self.read().sources.by_port.get(&index).cloned();
         known.or_else(|| self.incoming().by_port.get(&index).cloned())
     }
 
-    fn incoming(&self) -> std::sync::RwLockReadGuard<'_, Incoming> {
+    fn incoming(&self) -> std::sync::RwLockReadGuard<'_, Sources> {
         self.incoming.read().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -237,35 +255,71 @@ impl Directory {
     pub fn network_of_interface(&self, index: u32) -> Option<String> {
         let name = interface_name(index)?;
         let snapshot = self.read();
-        if let Some(network) = snapshot.bridges.get(&name) {
-            return Some(network.clone());
+        let plan = snapshot.plan.as_deref()?;
+        let network = |bridge: &str| {
+            plan.bridges
+                .iter()
+                .find(|managed| managed.name == bridge)
+                .map(|managed| managed.network.clone())
+        };
+        if let Some(network) = network(&name) {
+            return Some(network);
         }
         let master = fs::read_link(Path::new("/sys/class/net").join(&name).join("master")).ok()?;
-        let bridge = master.file_name()?.to_str()?;
-        snapshot.bridges.get(bridge).cloned()
+        network(master.file_name()?.to_str()?)
     }
 
     /// What to say about egress to `address` when it is a network's gateway, the Docker
     /// host's address on it.
     #[must_use]
     pub fn gateway_detail(&self, address: IpAddr) -> Option<String> {
-        self.read().gateways.get(&address).cloned()
+        let snapshot = self.read();
+        let bridge = snapshot
+            .plan
+            .as_deref()?
+            .bridges
+            .iter()
+            .find(|bridge| bridge.gateway == Some(address))?;
+        Some(format!(
+            "the Docker host, the gateway of {}",
+            bridge.network
+        ))
     }
 
     /// Hostnames of the `host:` rules of the container at `source`.
     #[must_use]
     pub fn rule_hosts(&self, source: IpAddr) -> Vec<(String, Duration)> {
-        self.read()
-            .rule_hosts
-            .get(&source)
-            .cloned()
-            .unwrap_or_default()
+        let snapshot = self.read();
+        let Some(plan) = snapshot.plan.as_deref() else {
+            return Vec::new();
+        };
+        let Some(source) = plan.sources.iter().find(|known| known.address == source) else {
+            return Vec::new();
+        };
+        let mut hosts: Vec<(String, Duration)> = plan
+            .egress_rules(source)
+            .iter()
+            .filter_map(|rule| match rule {
+                Rule::Accept {
+                    destination: Destination::Host { set, .. },
+                    ..
+                } => plan.host_set(*set).map(|set| (set.host.clone(), set.hold)),
+                _ => None,
+            })
+            .collect();
+        hosts.sort_unstable();
+        hosts.dedup();
+        hosts
     }
 
     /// The hostname sets of the current rules.
     #[must_use]
     pub fn host_sets(&self) -> Vec<HostSet> {
-        self.read().host_sets.clone()
+        self.read()
+            .plan
+            .as_deref()
+            .map(|plan| plan.host_sets.clone())
+            .unwrap_or_default()
     }
 
     /// Hostname sets of `container`'s current rules whose hostname, or pattern, matches
@@ -273,14 +327,19 @@ impl Directory {
     #[must_use]
     pub fn host_sets_for(&self, container: &str, names: &[String]) -> Vec<HostSet> {
         self.read()
-            .host_sets
-            .iter()
-            .filter(|set| {
-                set.container.as_str() == container
-                    && names.iter().any(|name| set.pattern.matches(name))
+            .plan
+            .as_deref()
+            .map(|plan| {
+                plan.host_sets
+                    .iter()
+                    .filter(|set| {
+                        set.container.as_str() == container
+                            && names.iter().any(|name| set.pattern.matches(name))
+                    })
+                    .cloned()
+                    .collect()
             })
-            .cloned()
-            .collect()
+            .unwrap_or_default()
     }
 
     /// Record that the container at `container` looked up `name` and got `address`.
@@ -326,35 +385,6 @@ impl Directory {
 }
 
 /// The name of the network interface with this index.
-/// What events say about each source of `plan`, in the plan's order.
-fn source_infos(plan: &Plan) -> Vec<(IpAddr, SourceInfo)> {
-    let ipv6_networks: std::collections::HashSet<&str> = plan
-        .bridges
-        .iter()
-        .filter(|bridge| bridge.ipv6)
-        .map(|bridge| bridge.network.as_str())
-        .collect();
-    plan.sources
-        .iter()
-        .map(|source| {
-            (
-                source.address,
-                SourceInfo {
-                    container: source.container.to_string(),
-                    network: source.network.clone(),
-                    mac: source.mac,
-                    port: source.port.map(|port| port.index),
-                    monitor: source.monitor,
-                    quarantine: source.quarantine,
-                    ipv6_network: ipv6_networks.contains(source.network.as_str()),
-                    domains: source.domains.clone(),
-                    names: name_rules(plan, source),
-                },
-            )
-        })
-        .collect()
-}
-
 fn name_rules(plan: &Plan, source: &crate::firewall::Source) -> Arc<[NameRule]> {
     let prefix = if source.address.is_ipv4() {
         SET_PREFIX_V4
@@ -427,7 +457,7 @@ mod tests {
             );
             let plan = Plan::build(&state, &mut MockResolver::default(), &[], false);
             let directory = Directory::default();
-            directory.update(&plan);
+            directory.update(&std::sync::Arc::new(plan.clone()));
             let source = directory
                 .source(test_support::ip("172.18.0.2"))
                 .expect("source");
@@ -457,8 +487,34 @@ mod tests {
             false,
         );
         let directory = Directory::default();
-        directory.update(&plan);
+        directory.update(&std::sync::Arc::new(plan.clone()));
         directory
+    }
+
+    #[test]
+    fn takes_over_what_it_expected_for_the_plan() {
+        let plan = std::sync::Arc::new(Plan::build(
+            &test_support::icc_state(),
+            &mut MockResolver::default(),
+            &[],
+            false,
+        ));
+        let directory = Directory::default();
+        directory.expect(&plan);
+        let expected = directory.attributed(ip("172.18.0.2")).expect("expected");
+        assert!(directory.source(ip("172.18.0.2")).is_none());
+        directory.update(&plan);
+        let web = directory.source(ip("172.18.0.2")).expect("web");
+        assert!(std::sync::Arc::ptr_eq(&expected, &web));
+        let mac = test_support::mac_of("172.18.0.2").expect("mac");
+        let (_, by_mac) = directory.by_mac(mac).expect("by MAC");
+        assert!(std::sync::Arc::ptr_eq(&by_mac, &web));
+        // What it expected for another plan isn't taken.
+        directory.expect(&Plan::default());
+        directory.update(&plan);
+        let again = directory.source(ip("172.18.0.2")).expect("web");
+        assert!(!std::sync::Arc::ptr_eq(&again, &web));
+        assert_eq!(*again, *web);
     }
 
     #[test]
@@ -487,21 +543,23 @@ mod tests {
         directory.expect(&plan);
         // Attributed by MAC, but not a known source for the packet hold yet.
         assert_eq!(
-            directory.by_mac(mac).map(|(_, info)| info.container),
+            directory
+                .by_mac(mac)
+                .map(|(_, info)| info.container.clone()),
             Some("web".to_string())
         );
         assert!(directory.source(ip("172.18.0.2")).is_none());
         assert_eq!(
             directory
                 .attributed(ip("172.18.0.2"))
-                .map(|info| info.container),
+                .map(|info| info.container.clone()),
             Some("web".to_string())
         );
-        directory.update(&plan);
+        directory.update(&std::sync::Arc::new(plan.clone()));
         assert!(directory.source(ip("172.18.0.2")).is_some());
         // An update without it forgets it, expected or not.
         directory.expect(&plan);
-        directory.update(&Plan::default());
+        directory.update(&std::sync::Arc::default());
         assert!(directory.by_mac(mac).is_none());
     }
 
@@ -531,7 +589,7 @@ mod tests {
             &[],
             false,
         );
-        directory.update(&plan);
+        directory.update(&std::sync::Arc::new(plan.clone()));
         assert!(directory.domain(web, ip("1.1.1.1")).is_some());
         // The address is gone: forgotten.
         let plan = Plan::build(
@@ -540,7 +598,7 @@ mod tests {
             &[],
             false,
         );
-        directory.update(&plan);
+        directory.update(&std::sync::Arc::new(plan.clone()));
         assert!(directory.domain(web, ip("1.1.1.1")).is_none());
     }
 
@@ -553,7 +611,7 @@ mod tests {
             false,
         );
         let directory = Directory::default();
-        directory.update(&plan);
+        directory.update(&std::sync::Arc::new(plan.clone()));
         let sets = directory.host_sets_for("web", &[test_support::HOST.to_string()]);
         assert_eq!(sets.len(), 1);
         assert_eq!(
@@ -576,7 +634,7 @@ mod tests {
             false,
         );
         let directory = Directory::default();
-        directory.update(&plan);
+        directory.update(&std::sync::Arc::new(plan.clone()));
         let found = |names: &[&str]| {
             directory
                 .host_sets_for(

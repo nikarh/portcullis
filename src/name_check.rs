@@ -255,7 +255,7 @@ struct ReportKey {
 
 /// A connection being checked.
 struct Checked {
-    source: SourceInfo,
+    source: Arc<SourceInfo>,
     phase: Phase,
     stream: Stream,
     /// Held packets, by ID, with the stream offset their data ends at.
@@ -1305,7 +1305,7 @@ mod tests {
         );
         let plan = Plan::build(&state, &mut MockResolver::default(), &[], false);
         let directory = Directory::default();
-        directory.update(&plan);
+        directory.update(&std::sync::Arc::new(plan.clone()));
         let mut sets = FakeSets::default();
         sets.0
             .insert((set(test_support::HOST), IpAddr::from(SHARED)));
