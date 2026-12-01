@@ -9,10 +9,11 @@
 //! namespace, so nothing the container controls is consulted.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
 use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_ROUTE};
@@ -363,17 +364,39 @@ pub struct Ports {
 /// Finds the bridge port of every address of a running container on a managed network,
 /// on every update.
 ///
-/// The ID of each container's namespace is asked for on every update, a request per
-/// container, and not remembered: nothing about a namespace file tells for certain that it
-/// is still the namespace an ID was given for. The kernel hands a new namespace the inode
-/// number of one that is gone, so a container restarted a moment after it stopped
-/// usually has a namespace file with the same device and inode as before, while the
-/// kernel may have given the old namespace's ID to another one meanwhile, and the new
-/// namespace another ID.
+/// The ID of a container's namespace is asked for (a request per container) only when it
+/// can't be known to be the one found before. Nothing about a namespace file alone tells
+/// that: the kernel hands a new namespace the inode number of one that is gone, so a
+/// container restarted a moment after it stopped usually has a namespace file with the same
+/// device and inode as before, while the kernel may have given the old namespace's ID to
+/// another one meanwhile, and the new namespace another ID. Holding the namespace open
+/// would keep stopped containers' namespaces alive.
+///
+/// So the ID is taken as known only while the container's namespace file has the same
+/// device and inode and the port found by the ID is still there, attached to the same
+/// bridge, its peer still in the namespace with that ID. A port goes away with the
+/// namespace its peer is in, and inode numbers are unique among namespaces that exist:
+/// while the port is there, its peer's namespace is, and a file with that namespace's inode
+/// is that namespace. A container that restarted has a new port.
 pub struct PortFinder {
     socket: RouteSocket,
     /// The host's interfaces, as found by the last update.
     links: Vec<Link>,
+    /// The namespace of each container found with a port by the last update.
+    namespaces: HashMap<ContainerId, KnownNamespace>,
+}
+
+/// A container's namespace, as found by an update, to tell at the next that it is still the
+/// same one (see [`PortFinder`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KnownNamespace {
+    /// The device and inode of the namespace file.
+    file: (u64, u64),
+    /// The ID the namespace has here.
+    id: i32,
+    /// The bridge, and the index of the container's port on it, whose peer was in the
+    /// namespace.
+    port: (u32, u32),
 }
 
 impl PortFinder {
@@ -381,6 +404,7 @@ impl PortFinder {
         Ok(Self {
             socket: RouteSocket::open()?,
             links: Vec::new(),
+            namespaces: HashMap::new(),
         })
     }
 
@@ -388,14 +412,24 @@ impl PortFinder {
     pub fn find(&mut self, state: &RuntimeState) -> io::Result<Ports> {
         self.socket.links(&mut self.links)?;
         let socket = &mut self.socket;
-        Ok(match_ports(state, &self.links, |path| {
-            socket.namespace_id(path)
-        }))
+        Ok(match_ports(
+            state,
+            &self.links,
+            &mut self.namespaces,
+            |path| fs::metadata(path).map(|file| (file.dev(), file.ino())),
+            |path| socket.namespace_id(path),
+        ))
+    }
+
+    /// Ask for every container's namespace ID at the next update, as if none was known.
+    pub fn forget_namespaces(&mut self) {
+        self.namespaces.clear();
     }
 }
 
-/// The ports of `state`'s containers among the host's `links`, with `namespace_id` the
-/// ID of the namespace whose file is at a path (see [`PortFinder`]).
+/// The ports of `state`'s containers among the host's `links`. `file` tells the device and
+/// inode of a namespace file, `namespace_id` the ID of the namespace whose file is at a path,
+/// asked for unless `known` has it (see [`PortFinder`]). `known` is updated.
 ///
 /// A container that is stopping has no port: Docker takes its interfaces back to the host
 /// and removes them, and its namespace, before it reports the container gone. The kernel
@@ -405,6 +439,8 @@ impl PortFinder {
 fn match_ports(
     state: &RuntimeState,
     links: &[Link],
+    known: &mut HashMap<ContainerId, KnownNamespace>,
+    mut file: impl FnMut(&Path) -> io::Result<(u64, u64)>,
     mut namespace_id: impl FnMut(&Path) -> io::Result<Option<i32>>,
 ) -> Ports {
     // By name, and ports by bridge and the namespace of their peer: the first of each, as
@@ -417,42 +453,68 @@ fn match_ports(
             by_peer.entry((master, peer)).or_insert(link);
         }
     }
+    known.retain(|id, _| state.containers().contains_key(id));
     let mut found = Ports::default();
     for container in state.containers().values() {
         if container.attachments.is_empty() {
             continue;
         }
+        let problem = |found: &mut Ports, problem| {
+            found.problems.push((container.id.clone(), problem));
+        };
         let Some(sandbox) = &container.sandbox else {
-            found
-                .problems
-                .push((container.id.clone(), PortProblem::NoNamespace));
+            known.remove(&container.id);
+            problem(&mut found, PortProblem::NoNamespace);
             continue;
         };
-        let namespace = match namespace_id(Path::new(sandbox)) {
-            Ok(Some(namespace)) => namespace,
-            Ok(None) => {
-                found
-                    .problems
-                    .push((container.id.clone(), PortProblem::NoNamespaceId));
-                continue;
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                debug!(container = %container.name, "the container's network namespace is gone; it is stopping");
-                found.stopping.insert(container.id.clone());
-                found.absent.extend(
-                    container
-                        .attachments
-                        .iter()
-                        .map(|attachment| attachment.ip_address),
-                );
-                continue;
-            }
+        let sandbox = Path::new(sandbox);
+        let stopping = |found: &mut Ports| {
+            debug!(container = %container.name, "the container's network namespace is gone; it is stopping");
+            found.stopping.insert(container.id.clone());
+            found.absent.extend(
+                container
+                    .attachments
+                    .iter()
+                    .map(|attachment| attachment.ip_address),
+            );
+        };
+        let identity = match file(sandbox) {
+            Ok(identity) => identity,
             Err(error) => {
-                found.problems.push((
-                    container.id.clone(),
-                    PortProblem::Namespace(error.to_string()),
-                ));
+                known.remove(&container.id);
+                if error.kind() == io::ErrorKind::NotFound {
+                    stopping(&mut found);
+                } else {
+                    problem(&mut found, PortProblem::Namespace(error.to_string()));
+                }
                 continue;
+            }
+        };
+        let same = known.get(&container.id).filter(|namespace| {
+            let (bridge, port) = namespace.port;
+            namespace.file == identity
+                && by_peer
+                    .get(&(bridge, namespace.id))
+                    .is_some_and(|link| link.index == port)
+        });
+        let namespace = if let Some(namespace) = same {
+            namespace.id
+        } else {
+            known.remove(&container.id);
+            match namespace_id(sandbox) {
+                Ok(Some(namespace)) => namespace,
+                Ok(None) => {
+                    problem(&mut found, PortProblem::NoNamespaceId);
+                    continue;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    stopping(&mut found);
+                    continue;
+                }
+                Err(error) => {
+                    problem(&mut found, PortProblem::Namespace(error.to_string()));
+                    continue;
+                }
             }
         };
         for attachment in &container.attachments {
@@ -463,6 +525,11 @@ fn match_ports(
                 continue;
             };
             if let Some(port) = by_peer.get(&(bridge, namespace)) {
+                known.entry(container.id.clone()).or_insert(KnownNamespace {
+                    file: identity,
+                    id: namespace,
+                    port: (bridge, port.index),
+                });
                 // Should stale state have two running containers with the address, the
                 // first one gets its port, as it gets the address in the plan (see
                 // `Plan::build`): a port and a MAC of different containers would match
@@ -591,12 +658,20 @@ mod tests {
             links
         }
 
+        /// The ports, with every namespace file the same (device and inode), nothing known
+        /// about namespaces before.
         fn ports_of(
             state: &RuntimeState,
             links: &[Link],
             namespace_id: impl FnMut(&Path) -> io::Result<Option<i32>>,
         ) -> Ports {
-            match_ports(state, links, namespace_id)
+            match_ports(
+                state,
+                links,
+                &mut HashMap::new(),
+                |_| Ok((1, 2)),
+                namespace_id,
+            )
         }
 
         #[test]
@@ -605,8 +680,15 @@ mod tests {
             // so the same namespace file, but another ID. Its old port is gone, and the
             // old namespace's ID is another container's now.
             let address = test_support::ip("172.18.0.2");
+            let mut known = HashMap::new();
             let before = bridge_with(&[link(7, "veth-old", Some(1), Some(4))]);
-            let found = ports_of(&state(), &before, |_| Ok(Some(4)));
+            let found = match_ports(
+                &state(),
+                &before,
+                &mut known,
+                |_| Ok((1, 2)),
+                |_| Ok(Some(4)),
+            );
             assert_eq!(
                 found.ports.get(&address).map(|port| port.name.as_str()),
                 Some("veth-old")
@@ -615,12 +697,116 @@ mod tests {
                 link(8, "veth-other", Some(1), Some(4)),
                 link(9, "veth-new", Some(1), Some(5)),
             ]);
-            let found = ports_of(&state(), &after, |_| Ok(Some(5)));
+            let found = match_ports(
+                &state(),
+                &after,
+                &mut known,
+                |_| Ok((1, 2)),
+                |_| Ok(Some(5)),
+            );
             assert_eq!(
                 found.ports.get(&address).map(|port| port.name.as_str()),
                 Some("veth-new")
             );
             assert!(found.absent.is_empty());
+        }
+
+        #[test]
+        fn asks_for_a_namespace_id_only_when_the_namespace_may_be_another() {
+            let address = test_support::ip("172.18.0.2");
+            let mut known = HashMap::new();
+            let mut asked = 0;
+            let mut find = |state: &RuntimeState, links: &[Link], file: (u64, u64), id: i32| {
+                let found = match_ports(
+                    state,
+                    links,
+                    &mut known,
+                    |_| Ok(file),
+                    |_| {
+                        asked += 1;
+                        Ok(Some(id))
+                    },
+                );
+                found.ports.get(&address).map(|port| port.name.clone())
+            };
+            let links = bridge_with(&[link(7, "veth-app", Some(1), Some(4))]);
+            assert_eq!(
+                find(&state(), &links, (1, 2), 4).as_deref(),
+                Some("veth-app")
+            );
+            // The same file, and the port found by its ID is still there: nothing to ask.
+            assert_eq!(
+                find(&state(), &links, (1, 2), 4).as_deref(),
+                Some("veth-app")
+            );
+            assert_eq!(
+                find(&state(), &links, (1, 2), 4).as_deref(),
+                Some("veth-app")
+            );
+            // Another file (the namespace was gone, and Docker made a new one).
+            assert_eq!(
+                find(&state(), &links, (1, 3), 4).as_deref(),
+                Some("veth-app")
+            );
+            // The same file, but the port is another (a restart, the namespace's inode
+            // reused): asked again, the new namespace with the same ID.
+            let restarted = bridge_with(&[link(8, "veth-new", Some(1), Some(4))]);
+            assert_eq!(
+                find(&state(), &restarted, (1, 3), 4).as_deref(),
+                Some("veth-new")
+            );
+            assert_eq!(
+                find(&state(), &restarted, (1, 3), 4).as_deref(),
+                Some("veth-new")
+            );
+            // The port's peer is now in another namespace than the one with the ID.
+            let moved = bridge_with(&[link(8, "veth-new", Some(1), Some(6))]);
+            assert_eq!(
+                find(&state(), &moved, (1, 3), 6).as_deref(),
+                Some("veth-new")
+            );
+            // No port: nothing to tell the namespace by, asked every time.
+            let none = bridge_with(&[]);
+            assert_eq!(find(&state(), &none, (1, 3), 6), None);
+            assert_eq!(find(&state(), &none, (1, 3), 6), None);
+            assert_eq!(
+                find(&state(), &moved, (1, 3), 6).as_deref(),
+                Some("veth-new")
+            );
+            // A removed container is forgotten.
+            assert_eq!(find(&RuntimeState::default(), &moved, (1, 3), 6), None);
+            drop(find);
+            assert_eq!(asked, 7);
+            assert!(known.is_empty());
+        }
+
+        #[test]
+        fn a_container_whose_namespace_file_is_gone_is_stopping() {
+            let address = test_support::ip("172.18.0.2");
+            let mut known = HashMap::new();
+            let links = bridge_with(&[link(7, "veth-app", Some(1), Some(4))]);
+            match_ports(
+                &state(),
+                &links,
+                &mut known,
+                |_| Ok((1, 2)),
+                |_| Ok(Some(4)),
+            );
+            assert_eq!(known.len(), 1);
+            let found = match_ports(
+                &state(),
+                &links,
+                &mut known,
+                |_| Err(io::Error::from(io::ErrorKind::NotFound)),
+                |_| panic!("not asked: there is no namespace"),
+            );
+            assert!(found.ports.is_empty());
+            assert_eq!(found.absent, HashSet::from([address]));
+            assert_eq!(
+                found.stopping,
+                HashSet::from([ContainerId::from("a".to_string())])
+            );
+            assert!(known.is_empty());
         }
 
         #[test]

@@ -772,6 +772,9 @@ fn discover(
                     changed = true;
                 } else if !placed && applier.missing_ports_reported.insert(port) {
                     warn!(container = %name, port, "the rules didn't have the bridge port of a running container they knew; updating them");
+                    // Whatever made them lose it, the update asks for every container's
+                    // namespace again.
+                    applier.ports.forget_namespaces();
                     changed = true;
                 }
             }
