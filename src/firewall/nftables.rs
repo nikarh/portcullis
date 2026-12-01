@@ -1439,12 +1439,13 @@ impl Elements {
     /// aren't known, and the sets are emptied and filled again) to these: delete what's gone
     /// and add what's new, in the same transaction, so that lookups of the others never
     /// miss. A map element whose verdict changed is deleted and added again.
-    fn render(&self, out: &mut Batch, previous: Option<&HashMap<ElementSet, Vec<Element>>>) {
-        let mut sets: Vec<ElementSet> = NamedSet::ALL
-            .into_iter()
-            .map(ElementSet::Named)
-            .chain([ElementSet::Quarantined])
-            .collect();
+    ///
+    /// Each set's elements are sorted, and once each, afterwards: as `previous` holds them.
+    fn render(&mut self, out: &mut Batch, previous: Option<&HashMap<ElementSet, Vec<Element>>>) {
+        for elements in self.0.values_mut() {
+            elements.sort_unstable();
+            elements.dedup();
+        }
         let mut ports: Vec<ElementSet> = self
             .0
             .keys()
@@ -1452,9 +1453,11 @@ impl Elements {
             .copied()
             .collect();
         ports.sort_unstable();
-        sets.extend(ports);
-        let mut old_sorted = Vec::new();
-        let mut new_sorted = Vec::new();
+        let sets = NamedSet::ALL
+            .into_iter()
+            .map(ElementSet::Named)
+            .chain([ElementSet::Quarantined])
+            .chain(ports);
         for set in sets {
             let new = self.0.get(&set).map_or(&[][..], Vec::as_slice);
             let old = previous.map(|previous| previous.get(&set).map_or(&[][..], Vec::as_slice));
@@ -1467,29 +1470,29 @@ impl Elements {
                 render_added(out, decl, new.to_vec());
                 continue;
             };
-            old_sorted.clear();
-            old_sorted.extend_from_slice(old);
-            old_sorted.sort_unstable();
-            old_sorted.dedup();
-            new_sorted.clear();
-            new_sorted.extend_from_slice(new);
-            new_sorted.sort_unstable();
-            new_sorted.dedup();
+            // Both sorted: one walk through both tells what is only in one of them.
+            let (mut deleted, mut added): (Vec<Element>, Vec<Element>) = (Vec::new(), Vec::new());
+            let (mut olds, mut news) = (old.iter().peekable(), new.iter().peekable());
+            loop {
+                match (olds.peek(), news.peek()) {
+                    (Some(was), Some(is)) => match was.cmp(is) {
+                        std::cmp::Ordering::Less => deleted.extend(olds.next().copied()),
+                        std::cmp::Ordering::Greater => added.extend(news.next().copied()),
+                        std::cmp::Ordering::Equal => {
+                            olds.next();
+                            news.next();
+                        }
+                    },
+                    (Some(_), None) => deleted.extend(olds.next().copied()),
+                    (None, Some(_)) => added.extend(news.next().copied()),
+                    (None, None) => break,
+                }
+            }
             // An element is there once, however many sources have it.
-            let mut deleted: Vec<Element> = old_sorted
-                .iter()
-                .filter(|element| new_sorted.binary_search(element).is_err())
-                .copied()
-                .collect();
             deleted.dedup_by(|a, b| a.key() == b.key());
             if !deleted.is_empty() {
                 out.push(Command::DeleteElements(decl.clone(), deleted));
             }
-            let added = new_sorted
-                .iter()
-                .filter(|element| old_sorted.binary_search(element).is_err())
-                .copied()
-                .collect();
             render_added(out, decl, added);
         }
     }
@@ -3629,7 +3632,7 @@ add chain bridge portcullis arp_check_monitor
                 "add rule bridge portcullis prerouting meta ibrname != @bridges accept".into(),
                 "add map bridge portcullis sources_by_mac { type ipv4_addr . ether_addr : verdict; elements = { 172.18.0.2 . 02:42:ac:12:00:02 : goto icc0 }; }".into(), "add rule bridge portcullis prerouting ip saddr . ether saddr vmap @sources_by_mac".into(),
                 // ARP may only announce the container's own address and MAC.
-                "add set bridge portcullis arp_by_mac { type ether_addr . ether_addr . ipv4_addr; elements = { 02:42:ac:12:00:02 . 02:42:ac:12:00:02 . 172.18.0.2, 02:42:ac:12:00:02 . 02:42:ac:12:00:02 . 0.0.0.0 }; }".into(), "add rule bridge portcullis prerouting ether saddr . arp saddr ether . arp saddr ip @arp_by_mac accept".into(),
+                "add set bridge portcullis arp_by_mac { type ether_addr . ether_addr . ipv4_addr; elements = { 02:42:ac:12:00:02 . 02:42:ac:12:00:02 . 0.0.0.0, 02:42:ac:12:00:02 . 02:42:ac:12:00:02 . 172.18.0.2 }; }".into(), "add rule bridge portcullis prerouting ether saddr . arp saddr ether . arp saddr ip @arp_by_mac accept".into(),
                 // Everything else is denied: IPv4 and ARP as a source that isn't the
                 // sender's, other frames (IPv6, VLAN tags) as frames.
                 denied_frames("meta ibrname @enforced_bridges", 'd'),
@@ -4344,7 +4347,7 @@ add chain bridge portcullis arp_check_monitor
         // ARP may only announce web's own address and MAC, from its port.
         assert_lines(
             &script,
-            &["add set bridge portcullis arp_by_port { type ifname . ether_addr . ether_addr . ipv4_addr; elements = { \"veth0a1b2c3\" . 02:42:ac:12:00:02 . 02:42:ac:12:00:02 . 172.18.0.2, \"veth0a1b2c3\" . 02:42:ac:12:00:02 . 02:42:ac:12:00:02 . 0.0.0.0 }; }".into(), "add rule bridge portcullis prerouting iifname . ether saddr . arp saddr ether . arp saddr ip @arp_by_port accept".into()],
+            &["add set bridge portcullis arp_by_port { type ifname . ether_addr . ether_addr . ipv4_addr; elements = { \"veth0a1b2c3\" . 02:42:ac:12:00:02 . 02:42:ac:12:00:02 . 0.0.0.0, \"veth0a1b2c3\" . 02:42:ac:12:00:02 . 02:42:ac:12:00:02 . 172.18.0.2 }; }".into(), "add rule bridge portcullis prerouting iifname . ether saddr . arp saddr ether . arp saddr ip @arp_by_port accept".into()],
         );
         // Anything else from web's port is denied at once, not held.
         let options = Options {
