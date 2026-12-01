@@ -385,7 +385,7 @@ impl Installed {
 struct Written {
     /// What each source's chain was written from. A chain written from the same isn't
     /// written again.
-    rules: HashMap<Chain, ChainInputs>,
+    rules: SourceChains,
     /// The rules of the chains written from the plan as a whole: base chains, limits and
     /// ARP checks. A chain with the same rules isn't written again.
     fixed: HashMap<Chain, Vec<Vec<Expr>>>,
@@ -644,7 +644,14 @@ where
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .map(|installed| installed.slots.0.clone())
+            .map(|installed| {
+                installed
+                    .slots
+                    .0
+                    .iter()
+                    .map(|(address, slot)| (*address, *slot))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -776,7 +783,18 @@ pub(super) fn fresh_batch_with_slots(
     slots: &BTreeMap<IpAddr, usize>,
 ) -> Batch {
     let mut batch = Batch::default();
-    render_update(plan, options, None, Slots(slots.clone()), &mut batch);
+    render_update(
+        plan,
+        options,
+        None,
+        Slots(
+            slots
+                .iter()
+                .map(|(address, slot)| (*address, *slot))
+                .collect(),
+        ),
+        &mut batch,
+    );
     batch
 }
 
@@ -1101,7 +1119,7 @@ fn render_update(
     // Flows are remembered by address: when an address goes to another container, or to
     // none, its flows must be reported again.
     let reassigned = previous.last.as_deref().is_some_and(|last| {
-        let now: HashMap<IpAddr, &ContainerName> = plan
+        let now: HashMap<IpAddr, &ContainerName, FastHash> = plan
             .sources
             .iter()
             .map(|source| (source.address, &source.container))
@@ -1390,7 +1408,7 @@ fn render_source_chains(
     plan: &Plan,
     options: Options,
     slots: &[usize],
-    previous: &mut HashMap<Chain, ChainInputs>,
+    previous: &mut SourceChains,
     installed: &mut Installed,
 ) {
     for (source, &slot) in plan.sources.iter().zip(slots) {
@@ -1499,17 +1517,87 @@ impl Written {
         source: &Source,
         chain: Chain,
         rules: &[Rule],
-        previous: &mut HashMap<Chain, ChainInputs>,
+        previous: &mut SourceChains,
         installed: &mut Installed,
     ) -> bool {
-        let (inputs, written) = match previous.remove(&chain) {
+        let (inputs, written) = match previous.of(chain).and_then(Option::take) {
             Some(inputs) if inputs.are(plan, source, rules) => (inputs, true),
             _ => (ChainInputs::of(plan, source, rules), false),
         };
-        installed.written.rules.insert(chain, inputs);
+        if let Some(entry) = installed.written.rules.of(chain) {
+            *entry = Some(inputs);
+        }
         written
     }
 }
+
+/// What the chains of sources were written from, by slot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SourceChains {
+    egress: Vec<Option<ChainInputs>>,
+    icc: Vec<Option<ChainInputs>>,
+}
+
+impl SourceChains {
+    /// The entry of `chain`, a source's chain.
+    fn of(&mut self, chain: Chain) -> Option<&mut Option<ChainInputs>> {
+        let (chains, slot) = match chain {
+            Chain::Egress(slot) => (&mut self.egress, slot),
+            Chain::Icc(slot) => (&mut self.icc, slot),
+            _ => return None,
+        };
+        if chains.len() <= slot {
+            chains.resize_with(slot + 1, || None);
+        }
+        chains.get_mut(slot)
+    }
+}
+
+/// `FxHash`, as rustc uses it: a fast hasher for the renderer's maps of container addresses,
+/// looked up for every source on every update. Docker gives out the addresses: nobody picks
+/// them to collide.
+#[derive(Debug, Default, Clone, Copy)]
+struct FxHasher(u64);
+
+impl FxHasher {
+    const fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl std::hash::Hasher for FxHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            if let Some(start) = word.get_mut(..chunk.len()) {
+                start.copy_from_slice(chunk);
+            }
+            self.add(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.add(u64::from(value));
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.add(u64::from(value));
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.add(value);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.add(value as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FastHash = std::hash::BuildHasherDefault<FxHasher>;
 
 /// A set whose elements updates change one by one: those of [`NamedSet`], quarantined
 /// ports, and ports under a limit.
@@ -1696,7 +1784,7 @@ struct SetElements {
     /// How many put each element of each set in.
     counts: BTreeMap<ElementSet, BTreeMap<Element, u32>>,
     /// What each source put in, by address.
-    sources: HashMap<IpAddr, Vec<(ElementSet, Element)>>,
+    sources: HashMap<IpAddr, Vec<(ElementSet, Element)>, FastHash>,
     /// What the bridges put in.
     bridges: Vec<(ElementSet, Element)>,
 }
@@ -1741,7 +1829,7 @@ impl SetElements {
                 .iter()
                 .any(|source| !self.sources.contains_key(&source.address))
         {
-            let present: HashSet<IpAddr> =
+            let present: HashSet<IpAddr, FastHash> =
                 plan.sources.iter().map(|source| source.address).collect();
             let counts = &mut self.counts;
             self.sources.retain(|address, before| {
@@ -1917,26 +2005,37 @@ impl FixedView {
 /// update to the next, so that its chains keep their names, and only those whose rules
 /// changed are written again; a new source takes the lowest free slot.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Slots(BTreeMap<IpAddr, usize>);
+struct Slots(HashMap<IpAddr, usize, FastHash>);
 
 impl Slots {
     fn assign(plan: &Plan, previous: &Self) -> Self {
-        let mut slots = BTreeMap::new();
-        let mut taken = BTreeSet::new();
+        let mut slots = HashMap::with_capacity_and_hasher(plan.sources.len(), FastHash::default());
+        // Whether each slot is taken.
+        let mut taken: Vec<bool> = Vec::with_capacity(plan.sources.len());
         for source in &plan.sources {
-            if let Some(&slot) = previous.0.get(&source.address)
-                && taken.insert(slot)
+            let Some(&slot) = previous.0.get(&source.address) else {
+                continue;
+            };
+            if taken.len() <= slot {
+                taken.resize(slot + 1, false);
+            }
+            if let Some(entry) = taken.get_mut(slot)
+                && !*entry
             {
+                *entry = true;
                 slots.insert(source.address, slot);
             }
         }
-        let mut free = (0..).filter(|slot| !taken.contains(slot));
+        let mut free = 0;
         for source in &plan.sources {
-            if !slots.contains_key(&source.address)
-                && let Some(slot) = free.next()
-            {
-                slots.insert(source.address, slot);
+            if slots.contains_key(&source.address) {
+                continue;
             }
+            while taken.get(free).copied().unwrap_or(false) {
+                free += 1;
+            }
+            slots.insert(source.address, free);
+            free += 1;
         }
         Self(slots)
     }
@@ -2084,12 +2183,15 @@ fn render_objects(
     declared: &mut Declarations,
 ) -> Installed {
     let mut installed = Installed::default();
+    // Collected, then sorted at once.
+    let mut chains = Vec::with_capacity(plan.sources.len() * 2 + 10);
+    let mut sets = Vec::with_capacity(plan.host_sets.len() * 2 + limits.len() * 2);
     // Written by `render_chain`, if their rules changed. Containers are only managed by
     // their IPv4 address on the bridge; see the IPv6 limitation.
     for (source, &slot) in plan.sources.iter().zip(slots) {
-        installed.chains.insert(Chain::Egress(slot));
+        chains.push(Chain::Egress(slot));
         if source.address.is_ipv4() && icc_chain_needed(plan, source, options) {
-            installed.chains.insert(Chain::Icc(slot));
+            chains.push(Chain::Icc(slot));
         }
     }
     let limited = (!plan.bridges.is_empty())
@@ -2108,17 +2210,17 @@ fn render_objects(
         .flatten();
     for chain in limited.chain(arp_checks).chain(name_checks) {
         declared.declare(out, Declaration::Chain(chain));
-        installed.chains.insert(chain);
+        chains.push(chain);
     }
     for &limit in limits {
-        installed.sets.insert(SetId::Limit {
+        sets.push(SetId::Limit {
             rate: limit.rate,
             value: limit.value,
         });
         declared.declare(out, Declaration::Set(limit.set()));
     }
     for &limit in limits {
-        installed.sets.insert(SetId::LimitPorts(limit));
+        sets.push(SetId::LimitPorts(limit));
         declared.declare(out, Declaration::Set(limit.ports()));
     }
     for set in &plan.host_sets {
@@ -2126,6 +2228,7 @@ fn render_objects(
             previous,
             previous_addresses: previous_host_addresses,
             installed: &mut installed,
+            sets: &mut sets,
         };
         if set.used_v4 {
             host_set.render(out, set, false, || set.v4());
@@ -2134,6 +2237,8 @@ fn render_objects(
             host_set.render(out, set, true, || set.v6());
         }
     }
+    installed.chains = chains.into_iter().collect();
+    installed.sets = sets.into_iter().collect();
     installed
 }
 
@@ -2787,6 +2892,8 @@ struct HostSetUpdate<'a> {
     /// Taken out of `previous`, as they're moved to `installed`.
     previous_addresses: &'a mut HashMap<SetId, Vec<IpAddr>>,
     installed: &'a mut Installed,
+    /// The sets the update has.
+    sets: &'a mut Vec<SetId>,
 }
 
 impl HostSetUpdate<'_> {
@@ -2865,7 +2972,7 @@ impl HostSetUpdate<'_> {
             }
         };
         self.installed.written.host_addresses.insert(id, listed);
-        self.installed.sets.insert(id);
+        self.sets.push(id);
     }
 }
 
