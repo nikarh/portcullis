@@ -17,8 +17,8 @@ sidebar:
 | `/run/portcullis.sock` | The events socket, when `events-socket` is set (it is in the packaged config) |
 | `/var/run/docker.sock` | Docker's API, read (`docker-socket`) |
 | `/var/lib/docker/containers/<id>/config.v2.json`, `hostconfig.json` | Read for containers that just started (`docker-root`), see [Finding new containers](/internals/discovery/) |
-| `/etc/resolv.conf`, `/run/systemd/resolve/resolv.conf` | Read on every rule update, for the host's DNS servers |
-| `/etc/docker/daemon.json` | Read on every rule update, for Docker's daemon-wide `dns` servers |
+| `/etc/resolv.conf`, `/run/systemd/resolve/resolv.conf` | For the host's DNS servers: looked at (`stat`) on every rule update, and read again when one of them changed |
+| `/etc/docker/daemon.json` | For Docker's daemon-wide `dns` servers: looked at on every rule update, and read again when it changed |
 
 ## nftables
 

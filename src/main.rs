@@ -467,6 +467,7 @@ struct Applier {
     owners: Owners,
     /// Forgets the tracked connections of addresses that change hands.
     connections: conntrack::Forgetter,
+    host_dns: host_dns::HostDns,
     /// Containers already reported as not having observable DNS.
     unobservable_reported: HashSet<String>,
     /// Containers whose bridge port can't be found, and why, as last reported.
@@ -556,9 +557,12 @@ fn apply_retry(failures: u32) -> Option<Duration> {
 impl Applier {
     fn apply(&mut self, state: &mut RuntimeState) -> Result<(), MainError> {
         let started = Instant::now();
-        // Re-read on every update, so changes to the host's DNS configuration are picked up.
-        let host_resolvers = host_dns::host_resolvers();
-        state.set_daemon_dns(host_dns::docker_daemon_dns());
+        // Looked at on every update, so changes to the host's DNS configuration are picked
+        // up.
+        self.host_dns.refresh();
+        if state.daemon_dns() != self.host_dns.daemon() {
+            state.set_daemon_dns(self.host_dns.daemon().to_vec());
+        }
         let finding = Instant::now();
         let found = match self.ports.find(state) {
             Ok(found) => found,
@@ -581,7 +585,7 @@ impl Applier {
             self.firewall.apply_with(
                 state,
                 &mut *hosts,
-                &host_resolvers,
+                self.host_dns.resolvers(),
                 self.monitor_all,
                 |plan| directory.expect(plan),
             )
@@ -1044,6 +1048,7 @@ fn run(config: &Config) -> Result<(), MainError> {
             Owners::default()
         }),
         connections: conntrack::Forgetter::default(),
+        host_dns: host_dns::HostDns::default(),
         unobservable_reported: HashSet::new(),
         port_problems: HashSet::new(),
         missing_ports_reported: HashSet::new(),
