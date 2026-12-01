@@ -3349,6 +3349,141 @@ mod tests {
     use crate::firewall::plan::HostSetId;
     use crate::firewall::test_support::{self, MockResolver};
 
+    /// Puts nothing anywhere: what an update costs Portcullis, without the kernel.
+    struct NullRunner;
+
+    impl NftRunner for NullRunner {
+        fn run(&self, _batch: &Batch) -> Result<(), FirewallError> {
+            Ok(())
+        }
+
+        fn run_encoded(&self, _batch: &mut [u8]) -> Result<(), FirewallError> {
+            Ok(())
+        }
+
+        fn installed(&self) -> Result<Option<Found>, FirewallError> {
+            Ok(None)
+        }
+
+        fn set_timeouts(
+            &self,
+            _sets: &[TimeoutSet<'_>],
+            _addresses: &[(IpAddr, Duration)],
+        ) -> Result<(), FirewallError> {
+            Ok(())
+        }
+    }
+
+    /// `count` containers as `e2e/latency.sh` starts them, on 10 networks, each with a port.
+    fn latency_state(count: usize) -> RuntimeState {
+        use crate::model::{
+            BridgePort, EgressRule, EgressTarget, IccAllowRule, IccMode, IccTarget,
+        };
+        use crate::pattern::NamePattern;
+        let mut state = RuntimeState::default();
+        for network in 0..10 {
+            test_support::add_network(
+                &mut state,
+                &format!("net{network}"),
+                &format!("10.{}.0.0/16", 200 + network),
+                &format!("10.{}.0.1", 200 + network),
+            );
+        }
+        let mut ports = HashMap::new();
+        for index in 0..count {
+            let network = index % 10;
+            let address = format!("10.{}.{}.{}", 200 + network, index / 250, 2 + index % 250);
+            let mut policy = test_support::policy(
+                IccMode::AllowListed,
+                vec![
+                    EgressRule {
+                        target: EgressTarget::IpCidr(test_support::net("198.51.100.3/32")),
+                        services: vec![test_support::tcp(443), test_support::tcp(80)],
+                    },
+                    EgressRule {
+                        target: EgressTarget::IpCidr(test_support::net("203.0.113.0/24")),
+                        services: vec![test_support::tcp(8000)],
+                    },
+                    EgressRule {
+                        target: EgressTarget::Hostname(NamePattern::host(&format!(
+                            "bg{index}.example.com"
+                        ))),
+                        services: vec![test_support::tcp(443)],
+                    },
+                ],
+            );
+            policy.icc_allow = vec![IccAllowRule {
+                target: IccTarget::Container(NamePattern::container(&format!(
+                    "bg{}",
+                    (index + 1) % count
+                ))),
+                services: vec![test_support::tcp(5432)],
+            }];
+            test_support::add_container(
+                &mut state,
+                &format!("{index:064x}"),
+                &format!("bg{index}"),
+                &[(&format!("net{network}"), &address, &[])],
+                policy,
+            );
+            ports.insert(
+                test_support::ip(&address),
+                BridgePort {
+                    name: format!("veth{index:07x}"),
+                    index: u32::try_from(1000 + index).expect("index"),
+                },
+            );
+        }
+        state.set_ports(ports, HashSet::new());
+        state
+    }
+
+    /// How long planning, and planning and rendering, an update that adds a container to
+    /// `count` take. `cargo test --release measure_ -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a test"]
+    fn measure_updates_that_add_a_container() {
+        for count in [50, 300] {
+            let state = latency_state(count + 1);
+            let mut without = state.clone();
+            let last = format!("{count:064x}");
+            without.apply_action(crate::model::RuntimeStateAction::RemoveContainer {
+                container_id: last.into(),
+            });
+            let firewall = NftablesFirewall::new(NullRunner, OPTIONS);
+            let mut resolver = MockResolver::default();
+            firewall
+                .apply(&without, &mut resolver, &[], false)
+                .expect("apply");
+            let (mut plans, mut updates) = (Vec::new(), Vec::new());
+            for _ in 0..200 {
+                let started = Instant::now();
+                let plan = Plan::build(&state, &mut resolver, &[], false);
+                plans.push(started.elapsed());
+                drop(plan);
+                for (added, current) in [(true, &state), (false, &without)] {
+                    let started = Instant::now();
+                    firewall
+                        .apply(current, &mut resolver, &[], false)
+                        .expect("apply");
+                    if added {
+                        updates.push(started.elapsed());
+                    }
+                }
+            }
+            plans.sort_unstable();
+            updates.sort_unstable();
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!(
+                    "{count} containers, adding one: plan {:?}, plan and render {:?} (medians)\n",
+                    plans[plans.len() / 2],
+                    updates[updates.len() / 2]
+                ),
+            );
+        }
+    }
+
     const OPTIONS: Options = Options {
         deny: DenyAction::Drop,
         log_group: 7,
