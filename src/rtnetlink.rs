@@ -44,8 +44,12 @@ const IFLA_ADDRESS: u16 = 1;
 const IFLA_IFNAME: u16 = 3;
 const IFLA_LINK: u16 = 5;
 const IFLA_MASTER: u16 = 10;
+const IFLA_EXT_MASK: u16 = 29;
 const IFLA_LINK_NETNSID: u16 = 37;
 const IFLA_TARGET_NETNSID: u16 = 46;
+
+/// Leave interfaces' statistics out of their descriptions (`IFLA_EXT_MASK`).
+const RTEXT_FILTER_SKIP_STATS: u32 = 1 << 3;
 
 const IFA_LOCAL: u16 = 2;
 const IFA_TARGET_NETNSID: u16 = 10;
@@ -56,7 +60,7 @@ const NETNSA_NSID: u16 = 1;
 const NETNSA_FD: u16 = 3;
 
 /// A network interface of the host.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Link {
     pub index: u32,
     pub name: String,
@@ -96,21 +100,41 @@ impl RouteSocket {
         })
     }
 
-    /// Every interface of the host.
-    pub fn links(&mut self) -> io::Result<Vec<Link>> {
-        let mut links = Vec::new();
+    /// Every interface of the host, into `links`, whose entries (and their names' room)
+    /// are reused. Without statistics: the kernel then has less to gather and send.
+    pub fn links(&mut self, links: &mut Vec<Link>) -> io::Result<()> {
+        let mut count = 0;
         self.exchange(
             RTM_GETLINK,
             NLM_F_DUMP,
-            |request| request.extend_from_slice(&[0; IFINFOMSG_LEN]),
+            |request| {
+                request.extend_from_slice(&[0; IFINFOMSG_LEN]);
+                push_attribute(
+                    request,
+                    IFLA_EXT_MASK,
+                    &RTEXT_FILTER_SKIP_STATS.to_ne_bytes(),
+                );
+            },
             |message_type, body| {
-                if message_type == RTM_NEWLINK {
-                    links.extend(parse_link(body));
+                if message_type != RTM_NEWLINK {
+                    return false;
+                }
+                if let Some(link) = links.get_mut(count) {
+                    if parse_link_into(body, link) {
+                        count += 1;
+                    }
+                } else {
+                    let mut link = Link::default();
+                    if parse_link_into(body, &mut link) {
+                        links.push(link);
+                        count += 1;
+                    }
                 }
                 false
             },
         )?;
-        Ok(links)
+        links.truncate(count);
+        Ok(())
     }
 
     /// The interface with `index`, in the namespace with ID `namespace` (as this namespace
@@ -348,20 +372,25 @@ pub struct Ports {
 /// namespace another ID.
 pub struct PortFinder {
     socket: RouteSocket,
+    /// The host's interfaces, as found by the last update.
+    links: Vec<Link>,
 }
 
 impl PortFinder {
     pub fn open() -> io::Result<Self> {
         Ok(Self {
             socket: RouteSocket::open()?,
+            links: Vec::new(),
         })
     }
 
     /// The bridge ports of the containers of `state`.
     pub fn find(&mut self, state: &RuntimeState) -> io::Result<Ports> {
-        let links = self.socket.links()?;
+        self.socket.links(&mut self.links)?;
         let socket = &mut self.socket;
-        Ok(match_ports(state, &links, |path| socket.namespace_id(path)))
+        Ok(match_ports(state, &self.links, |path| {
+            socket.namespace_id(path)
+        }))
     }
 }
 
@@ -455,20 +484,32 @@ fn match_ports(
 }
 
 fn parse_link(body: &[u8]) -> Option<Link> {
-    let index = u32::from_ne_bytes(body.get(4..8)?.try_into().ok()?);
-    let mut link = Link {
-        index,
-        name: String::new(),
-        master: None,
-        peer_namespace: None,
-        peer_index: None,
-        mac: None,
+    let mut link = Link::default();
+    parse_link_into(body, &mut link).then_some(link)
+}
+
+/// Parse an `RTM_NEWLINK` message into `link`, reusing the room of its name. Returns
+/// whether it was one.
+fn parse_link_into(body: &[u8], link: &mut Link) -> bool {
+    let (Some(index), Some(attributes_)) = (
+        body.get(4..8)
+            .and_then(|index| index.try_into().ok())
+            .map(u32::from_ne_bytes),
+        body.get(IFINFOMSG_LEN..),
+    ) else {
+        return false;
     };
-    for (kind, value) in attributes(body.get(IFINFOMSG_LEN..)?) {
+    link.index = index;
+    link.name.clear();
+    link.master = None;
+    link.peer_namespace = None;
+    link.peer_index = None;
+    link.mac = None;
+    for (kind, value) in attributes(attributes_) {
         match kind {
             IFLA_IFNAME => {
                 let name = value.split(|byte| *byte == 0).next().unwrap_or_default();
-                link.name = String::from_utf8_lossy(name).into_owned();
+                link.name.push_str(&String::from_utf8_lossy(name));
             }
             IFLA_MASTER => link.master = ne_u32(value),
             IFLA_LINK_NETNSID => link.peer_namespace = ne_u32(value).map(u32::cast_signed),
@@ -479,7 +520,7 @@ fn parse_link(body: &[u8]) -> Option<Link> {
             _ => {}
         }
     }
-    Some(link)
+    true
 }
 
 /// The address of an `RTM_NEWADDR` message, if it is an IPv4 address of interface `index`.
