@@ -469,6 +469,9 @@ struct Applier {
     unobservable_reported: HashSet<String>,
     /// Containers whose bridge port can't be found, and why, as last reported.
     port_problems: HashSet<(ContainerId, rtnetlink::PortProblem)>,
+    /// Bridge ports reported as a known container's that its rules didn't have (and the
+    /// rules updated for), until the rules have them.
+    missing_ports_reported: HashSet<u32>,
     /// Updates that failed in a row: the rules are those of an earlier state.
     failures: u32,
     saver: Saver,
@@ -730,12 +733,21 @@ impl Applier {
 
 /// Find the containers behind bridge ports packets are held from, without waiting for
 /// Docker (see `discovery`), and apply rules for them.
+///
+/// A container found that is already known as it is, but whose rules don't have the port
+/// it was found behind, means the rules went out of step with the host: that is reported,
+/// and the rules are updated anyway, which finds every container's port again, once per
+/// port.
 fn discover(
     discovery: &mut Discovery,
     ports: HashSet<u32>,
     state: &mut RuntimeState,
     applier: &mut Applier,
 ) {
+    let directory = &applier.directory;
+    applier
+        .missing_ports_reported
+        .retain(|port| directory.by_port(*port).is_none());
     let mut changed = false;
     for port in ports {
         if applier.directory.by_port(port).is_some() {
@@ -744,10 +756,22 @@ fn discover(
         let started = Instant::now();
         match discovery.container(port, state.networks()) {
             Ok(Some(container)) => {
-                info!(container = %container.name, port, took = ?started.elapsed(), "found a container behind a bridge port before Docker reported it");
-                changed |= state.apply_action(RuntimeStateAction::DiscoverContainer {
-                    container: Box::new(container),
+                let name = container.name.clone();
+                let placed = container.attachments.iter().all(|attachment| {
+                    state
+                        .port(attachment.ip_address)
+                        .known()
+                        .is_some_and(|known| known.index == port)
                 });
+                if state.apply_action(RuntimeStateAction::DiscoverContainer {
+                    container: Box::new(container),
+                }) {
+                    info!(container = %name, port, took = ?started.elapsed(), "found a container behind a bridge port before Docker reported it");
+                    changed = true;
+                } else if !placed && applier.missing_ports_reported.insert(port) {
+                    warn!(container = %name, port, "the rules didn't have the bridge port of a running container they knew; updating them");
+                    changed = true;
+                }
             }
             Ok(None) => trace!(port, "no container behind the port yet"),
             Err(error) => debug!(port, %error, "can't find the container behind a port"),
@@ -1010,6 +1034,7 @@ fn run(config: &Config) -> Result<(), MainError> {
         }),
         unobservable_reported: HashSet::new(),
         port_problems: HashSet::new(),
+        missing_ports_reported: HashSet::new(),
         failures: 0,
         saver: Saver::spawn(Arc::clone(&firewall)),
         ports: rtnetlink::PortFinder::open().map_err(MainError::SourceHold)?,
