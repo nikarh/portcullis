@@ -26,7 +26,7 @@ use tracing::debug;
 use crate::docker::raw::DockerHostConfig;
 use crate::model::{Container, Network, NetworkAttachment, NetworkId};
 use crate::monitor::{policy_from_labels, runtime_dns_servers};
-use crate::rtnetlink::RouteSocket;
+use crate::rtnetlink::{Link, PortFinder, RouteSocket};
 
 pub const DEFAULT_CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
@@ -105,18 +105,39 @@ impl Discovery {
         &mut self,
         port: u32,
         networks: &HashMap<NetworkId, Network>,
+        ports: &PortFinder,
     ) -> io::Result<Option<Container>> {
-        let Some(link) = self.links.link(port, None)? else {
-            return Ok(None);
+        // The port and its bridge as the kernel reported them (see `LinkTable`), or as it
+        // has them now, if they aren't known (yet) as a port with its peer elsewhere.
+        let (master, namespace, peer) = if let Some(&Link {
+            master: Some(master),
+            peer_namespace: Some(namespace),
+            peer_index: Some(peer),
+            ..
+        }) = ports.link(port)
+        {
+            (master, namespace, peer)
+        } else {
+            let Some(link) = self.links.link(port, None)? else {
+                return Ok(None);
+            };
+            let (Some(master), Some(namespace), Some(peer)) =
+                (link.master, link.peer_namespace, link.peer_index)
+            else {
+                debug!(port, "not a veth with its peer in another namespace");
+                return Ok(None);
+            };
+            (master, namespace, peer)
         };
-        let (Some(master), Some(namespace), Some(peer)) =
-            (link.master, link.peer_namespace, link.peer_index)
-        else {
-            debug!(port = %link.name, "not a veth with its peer in another namespace");
-            return Ok(None);
-        };
-        let Some(bridge) = self.links.link(master, None)? else {
-            return Ok(None);
+        let queried;
+        let bridge = if let Some(bridge) = ports.link(master) {
+            bridge
+        } else {
+            let Some(bridge) = self.links.link(master, None)? else {
+                return Ok(None);
+            };
+            queried = bridge;
+            &queried
         };
         let Some(network) = networks
             .values()
@@ -134,11 +155,14 @@ impl Discovery {
             .map(IpAddr::V4)
             .find(|address| network.subnet.contains(address))
         else {
-            debug!(port = %link.name, "the container's interface has no address on its network yet");
+            debug!(
+                port,
+                "the container's interface has no address on its network yet"
+            );
             return Ok(None);
         };
         let Some((id, pid, host_config)) = self.container_in(namespace) else {
-            debug!(port = %link.name, "no container process in the port's namespace yet");
+            debug!(port, "no container process in the port's namespace yet");
             return Ok(None);
         };
         let host_config = host_config?;
@@ -445,8 +469,12 @@ mod tests {
             policy_file::DEFAULT_POLICY_DIR.into(),
         )
         .expect("discovery");
+        let mut ports = PortFinder::open().expect("ports");
+        ports.refresh().expect("interfaces");
         let started = std::time::Instant::now();
-        let container = discovery.container(index, &networks).expect("lookup");
+        let container = discovery
+            .container(index, &networks, &ports)
+            .expect("lookup");
         let elapsed = started.elapsed();
         let _ = std::io::Write::write_fmt(
             &mut std::io::stderr(),

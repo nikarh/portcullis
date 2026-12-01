@@ -761,12 +761,15 @@ fn discover(
         .missing_ports_reported
         .retain(|port| directory.by_port(*port).is_none());
     let mut changed = false;
+    if let Err(error) = applier.ports.refresh() {
+        debug!(%error, "can't bring the host's interfaces up to date");
+    }
     for port in ports {
         if applier.directory.by_port(port).is_some() {
             continue;
         }
         let started = Instant::now();
-        match discovery.container(port, state.networks()) {
+        match discovery.container(port, state.networks(), &applier.ports) {
             Ok(Some(container)) => {
                 let name = container.name.clone();
                 let placed = container.attachments.iter().all(|attachment| {

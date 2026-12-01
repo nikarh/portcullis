@@ -8,12 +8,11 @@
 //! whose peer is in the container's namespace. Nothing runs inside the container's
 //! namespace, so nothing the container controls is consulted.
 
-use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
 use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_ROUTE};
@@ -22,13 +21,14 @@ use tracing::debug;
 use crate::model::{BridgePort, ContainerId, MacAddress, RuntimeState};
 
 use crate::nfnetlink::{
-    NLM_F_REQUEST, NLMSG_ERROR, ack_error, attributes, messages, push_attribute,
+    NLM_F_REQUEST, NLMSG_ERROR, ack_error, attributes, is_overrun, messages, push_attribute,
 };
 
 const NLMSG_DONE: u16 = 3;
 const NLM_F_DUMP: u16 = 0x300;
 
 const RTM_NEWLINK: u16 = 16;
+const RTM_DELLINK: u16 = 17;
 const RTM_GETLINK: u16 = 18;
 const RTM_NEWADDR: u16 = 20;
 const RTM_GETADDR: u16 = 22;
@@ -39,7 +39,11 @@ const IFINFOMSG_LEN: usize = 16;
 const IFADDRMSG_LEN: usize = 8;
 const RTGENMSG_LEN: usize = 4;
 
+const AF_UNSPEC: u8 = 0;
 const AF_INET: u8 = 2;
+
+/// Look at what came in without taking it (`recv`).
+const MSG_PEEK: i32 = 2;
 
 const IFLA_ADDRESS: u16 = 1;
 const IFLA_IFNAME: u16 = 3;
@@ -47,7 +51,9 @@ const IFLA_LINK: u16 = 5;
 const IFLA_MASTER: u16 = 10;
 const IFLA_EXT_MASK: u16 = 29;
 const IFLA_LINK_NETNSID: u16 = 37;
+const IFLA_NEW_NETNSID: u16 = 45;
 const IFLA_TARGET_NETNSID: u16 = 46;
+const IFLA_NEW_IFINDEX: u16 = 49;
 
 /// Leave interfaces' statistics out of their descriptions (`IFLA_EXT_MASK`).
 const RTEXT_FILTER_SKIP_STATS: u32 = 1 << 3;
@@ -101,10 +107,10 @@ impl RouteSocket {
         })
     }
 
-    /// Every interface of the host, into `links`, whose entries (and their names' room)
-    /// are reused. Without statistics: the kernel then has less to gather and send.
-    pub fn links(&mut self, links: &mut Vec<Link>) -> io::Result<()> {
-        let mut count = 0;
+    /// Every interface of the host, into `links` (what was there before is replaced).
+    /// Without IPv6 statistics: the kernel then has less to gather and send.
+    pub fn links(&mut self, links: &mut BTreeMap<u32, Link>) -> io::Result<()> {
+        links.clear();
         self.exchange(
             RTM_GETLINK,
             NLM_F_DUMP,
@@ -117,24 +123,14 @@ impl RouteSocket {
                 );
             },
             |message_type, body| {
-                if message_type != RTM_NEWLINK {
-                    return false;
-                }
-                if let Some(link) = links.get_mut(count) {
-                    if parse_link_into(body, link) {
-                        count += 1;
-                    }
-                } else {
-                    let mut link = Link::default();
-                    if parse_link_into(body, &mut link) {
-                        links.push(link);
-                        count += 1;
-                    }
+                if message_type == RTM_NEWLINK
+                    && let Some(link) = parse_link(body)
+                {
+                    links.insert(link.index, link);
                 }
                 false
             },
         )?;
-        links.truncate(count);
         Ok(())
     }
 
@@ -317,6 +313,160 @@ fn bridge_ports(buffer: &[u8]) -> Vec<u32> {
         .collect()
 }
 
+/// How many times the interfaces are listed in a row while they keep changing, before the
+/// table is taken as it is, to be listed again at the next refresh.
+const SYNC_ATTEMPTS: usize = 3;
+
+/// The host's interfaces, kept as the kernel has them from its reports of their changes
+/// (`RTNLGRP_LINK`), read without waiting, rather than listed on every update. They are
+/// listed again (a dump) at first, when reports were lost (`ENOBUFS`), and when asked to.
+pub struct LinkTable {
+    changes: Socket,
+    buffer: Vec<u8>,
+    links: BTreeMap<u32, Link>,
+    /// The table is what the kernel has, but for the reports not read yet.
+    synced: bool,
+}
+
+impl LinkTable {
+    pub fn open() -> io::Result<Self> {
+        let mut changes = Socket::new(NETLINK_ROUTE)?;
+        changes.bind_auto()?;
+        changes.add_membership(RTNLGRP_LINK)?;
+        changes.set_non_blocking(true)?;
+        Ok(Self {
+            changes,
+            buffer: Vec::with_capacity(1 << 16),
+            links: BTreeMap::new(),
+            synced: false,
+        })
+    }
+
+    /// The interfaces, by index, as of the last refresh.
+    #[must_use]
+    pub fn links(&self) -> &BTreeMap<u32, Link> {
+        &self.links
+    }
+
+    /// List every interface again at the next refresh.
+    pub fn resync(&mut self) {
+        self.synced = false;
+    }
+
+    /// Take in the reports of changes since the last refresh, or list the interfaces with
+    /// `socket` when the table isn't in sync.
+    pub fn refresh(&mut self, socket: &mut RouteSocket) -> io::Result<()> {
+        if self.synced {
+            match self.read_changes(true) {
+                Ok(()) => return Ok(()),
+                Err(error) if is_overrun(&error) => {
+                    debug!(
+                        "interfaces changed faster than their reports were read; listing them again"
+                    );
+                    self.synced = false;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        // A report of a change made while the listing runs may tell less than the listing
+        // found: the listing is only taken when no change came in while it ran.
+        for _ in 0..SYNC_ATTEMPTS {
+            self.read_changes(false)?;
+            socket.links(&mut self.links)?;
+            if !self.changes_pending()? {
+                self.synced = true;
+                return Ok(());
+            }
+        }
+        // Changes keep coming: take their reports in, and list again next time.
+        self.read_changes(true)?;
+        Ok(())
+    }
+
+    /// Read the reports that came in, and take them in if `apply`. Lost reports are an
+    /// error (`ENOBUFS`) when they are to be taken in.
+    fn read_changes(&mut self, apply: bool) -> io::Result<()> {
+        loop {
+            self.buffer.clear();
+            match self.changes.recv(&mut self.buffer, 0) {
+                Ok(_) => {
+                    if apply {
+                        for message in messages(&self.buffer) {
+                            apply_change(&mut self.links, message.message_type, message.body);
+                        }
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) if !apply && is_overrun(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Whether reports came in (or were lost), without reading them.
+    fn changes_pending(&mut self) -> io::Result<bool> {
+        self.buffer.clear();
+        match self.changes.recv(&mut self.buffer, MSG_PEEK) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            Err(error) if is_overrun(&error) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Take a report of an interface change into `links`.
+fn apply_change(links: &mut BTreeMap<u32, Link>, message_type: u16, body: &[u8]) {
+    // Only reports of the interfaces themselves: bridge ports are also reported in the
+    // bridge family, which tells nothing about their peer, and reports a port "deleted"
+    // when it only leaves its bridge.
+    if body.first() != Some(&AF_UNSPEC) {
+        return;
+    }
+    let Some(index) = body.get(4..8).and_then(ne_u32) else {
+        return;
+    };
+    match message_type {
+        RTM_NEWLINK => {
+            let link = links.entry(index).or_default();
+            if !parse_link_into(body, link) {
+                links.remove(&index);
+            }
+        }
+        RTM_DELLINK => {
+            // It moved to another namespace. A veth whose peer it was (as Docker moves a
+            // container's end into the container's namespace) now has its peer there, but
+            // the kernel reports nothing about that veth until it changes otherwise.
+            let moved = body
+                .get(IFINFOMSG_LEN..)
+                .map_or((None, None), |attributes_| {
+                    let mut moved = (None, None);
+                    for (kind, value) in attributes(attributes_) {
+                        match kind {
+                            IFLA_NEW_NETNSID => moved.0 = ne_u32(value).map(u32::cast_signed),
+                            IFLA_NEW_IFINDEX => moved.1 = ne_u32(value),
+                            _ => {}
+                        }
+                    }
+                    moved
+                });
+            if let (Some(namespace), new_index) = moved {
+                for link in links.values_mut() {
+                    if link.index != index
+                        && link.peer_namespace.is_none()
+                        && link.peer_index == Some(index)
+                    {
+                        link.peer_namespace = Some(namespace);
+                        link.peer_index = Some(new_index.unwrap_or(index));
+                    }
+                }
+            }
+            links.remove(&index);
+        }
+        _ => {}
+    }
+}
+
 /// Why a container's traffic can't be bound to its bridge port, and is only checked by
 /// address and MAC.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -362,36 +512,37 @@ pub struct Ports {
 }
 
 /// Finds the bridge port of every address of a running container on a managed network,
-/// on every update.
+/// on every update, from the host's interfaces as [`LinkTable`] keeps them.
 ///
 /// The ID of a container's namespace is asked for (a request per container) only when it
 /// can't be known to be the one found before. Nothing about a namespace file alone tells
-/// that: the kernel hands a new namespace the inode number of one that is gone, so a
-/// container restarted a moment after it stopped usually has a namespace file with the same
-/// device and inode as before, while the kernel may have given the old namespace's ID to
-/// another one meanwhile, and the new namespace another ID. Holding the namespace open
-/// would keep stopped containers' namespaces alive.
+/// that: the kernel hands a new namespace the inode number of one that is gone, and its
+/// IDs too, so a container restarted a moment after it stopped can have a namespace file
+/// with the same device and inode as before, and its new namespace another ID while the
+/// old one's is another namespace's. Holding the namespace open would keep stopped
+/// containers' namespaces alive.
 ///
-/// So the ID is taken as known only while the container's namespace file has the same
-/// device and inode and the port found by the ID is still there, attached to the same
-/// bridge, its peer still in the namespace with that ID. A port goes away with the
-/// namespace its peer is in, and inode numbers are unique among namespaces that exist:
-/// while the port is there, its peer's namespace is, and a file with that namespace's inode
-/// is that namespace. A container that restarted has a new port.
+/// So the ID is taken as known while the container has the same namespace file (path)
+/// and the port found by the ID is still there, attached to the same bridge, its peer in
+/// the namespace with that ID. Docker gives a container a namespace file of its own on
+/// every start (or Portcullis found it as its process's, `/proc/<pid>/ns/net`), and a
+/// port goes away with the namespace its peer is in. Should the rules still miss a
+/// container's port, its packets are held, and the container found behind the port
+/// makes every ID asked for again, and the interfaces listed again
+/// ([`Self::forget_namespaces`]).
 pub struct PortFinder {
     socket: RouteSocket,
-    /// The host's interfaces, as found by the last update.
-    links: Vec<Link>,
+    table: LinkTable,
     /// The namespace of each container found with a port by the last update.
     namespaces: HashMap<ContainerId, KnownNamespace>,
 }
 
 /// A container's namespace, as found by an update, to tell at the next that it is still the
 /// same one (see [`PortFinder`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct KnownNamespace {
-    /// The device and inode of the namespace file.
-    file: (u64, u64),
+    /// The namespace file.
+    sandbox: String,
     /// The ID the namespace has here.
     id: i32,
     /// The bridge, and the index of the container's port on it, whose peer was in the
@@ -403,50 +554,61 @@ impl PortFinder {
     pub fn open() -> io::Result<Self> {
         Ok(Self {
             socket: RouteSocket::open()?,
-            links: Vec::new(),
+            table: LinkTable::open()?,
             namespaces: HashMap::new(),
         })
     }
 
+    /// Bring the host's interfaces up to date, see [`LinkTable::refresh`].
+    pub fn refresh(&mut self) -> io::Result<()> {
+        self.table.refresh(&mut self.socket)
+    }
+
+    /// The interface with `index`, as of the last refresh.
+    #[must_use]
+    pub fn link(&self, index: u32) -> Option<&Link> {
+        self.table.links().get(&index)
+    }
+
     /// The bridge ports of the containers of `state`.
     pub fn find(&mut self, state: &RuntimeState) -> io::Result<Ports> {
-        self.socket.links(&mut self.links)?;
+        self.refresh()?;
         let socket = &mut self.socket;
         Ok(match_ports(
             state,
-            &self.links,
+            self.table.links().values(),
             &mut self.namespaces,
-            |path| fs::metadata(path).map(|file| (file.dev(), file.ino())),
             |path| socket.namespace_id(path),
         ))
     }
 
-    /// Ask for every container's namespace ID at the next update, as if none was known.
+    /// Ask for every container's namespace ID at the next update, as if none was known,
+    /// and list the interfaces again.
     pub fn forget_namespaces(&mut self) {
         self.namespaces.clear();
+        self.table.resync();
     }
 }
 
-/// The ports of `state`'s containers among the host's `links`. `file` tells the device and
-/// inode of a namespace file, `namespace_id` the ID of the namespace whose file is at a path,
-/// asked for unless `known` has it (see [`PortFinder`]). `known` is updated.
+/// The ports of `state`'s containers among the host's `links` (in the order of their
+/// indexes). `namespace_id` tells the ID of the namespace whose file is at a path, asked
+/// for unless `known` has it (see [`PortFinder`]). `known` is updated.
 ///
 /// A container that is stopping has no port: Docker takes its interfaces back to the host
 /// and removes them, and its namespace, before it reports the container gone. The kernel
 /// names the peer's namespace of every veth whose peer is in another one (giving the
 /// namespace an ID if it has none), so a container that has a port is always found by it.
 /// Only a container whose namespace can't be identified is a problem.
-fn match_ports(
+fn match_ports<'a>(
     state: &RuntimeState,
-    links: &[Link],
+    links: impl IntoIterator<Item = &'a Link>,
     known: &mut HashMap<ContainerId, KnownNamespace>,
-    mut file: impl FnMut(&Path) -> io::Result<(u64, u64)>,
     mut namespace_id: impl FnMut(&Path) -> io::Result<Option<i32>>,
 ) -> Ports {
     // By name, and ports by bridge and the namespace of their peer: the first of each, as
     // a search through the list would find.
-    let mut by_name: HashMap<&str, u32> = HashMap::with_capacity(links.len());
-    let mut by_peer: HashMap<(u32, i32), &Link> = HashMap::with_capacity(links.len());
+    let mut by_name: HashMap<&str, u32> = HashMap::new();
+    let mut by_peer: HashMap<(u32, i32), &Link> = HashMap::new();
     for link in links {
         by_name.entry(link.name.as_str()).or_insert(link.index);
         if let (Some(master), Some(peer)) = (link.master, link.peer_namespace) {
@@ -459,40 +621,16 @@ fn match_ports(
         if container.attachments.is_empty() {
             continue;
         }
-        let problem = |found: &mut Ports, problem| {
-            found.problems.push((container.id.clone(), problem));
-        };
         let Some(sandbox) = &container.sandbox else {
             known.remove(&container.id);
-            problem(&mut found, PortProblem::NoNamespace);
+            found
+                .problems
+                .push((container.id.clone(), PortProblem::NoNamespace));
             continue;
-        };
-        let sandbox = Path::new(sandbox);
-        let stopping = |found: &mut Ports| {
-            debug!(container = %container.name, "the container's network namespace is gone; it is stopping");
-            found.stopping.insert(container.id.clone());
-            found.absent.extend(
-                container
-                    .attachments
-                    .iter()
-                    .map(|attachment| attachment.ip_address),
-            );
-        };
-        let identity = match file(sandbox) {
-            Ok(identity) => identity,
-            Err(error) => {
-                known.remove(&container.id);
-                if error.kind() == io::ErrorKind::NotFound {
-                    stopping(&mut found);
-                } else {
-                    problem(&mut found, PortProblem::Namespace(error.to_string()));
-                }
-                continue;
-            }
         };
         let same = known.get(&container.id).filter(|namespace| {
             let (bridge, port) = namespace.port;
-            namespace.file == identity
+            namespace.sandbox == *sandbox
                 && by_peer
                     .get(&(bridge, namespace.id))
                     .is_some_and(|link| link.index == port)
@@ -501,18 +639,30 @@ fn match_ports(
             namespace.id
         } else {
             known.remove(&container.id);
-            match namespace_id(sandbox) {
+            match namespace_id(Path::new(sandbox)) {
                 Ok(Some(namespace)) => namespace,
                 Ok(None) => {
-                    problem(&mut found, PortProblem::NoNamespaceId);
+                    found
+                        .problems
+                        .push((container.id.clone(), PortProblem::NoNamespaceId));
                     continue;
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    stopping(&mut found);
+                    debug!(container = %container.name, "the container's network namespace is gone; it is stopping");
+                    found.stopping.insert(container.id.clone());
+                    found.absent.extend(
+                        container
+                            .attachments
+                            .iter()
+                            .map(|attachment| attachment.ip_address),
+                    );
                     continue;
                 }
                 Err(error) => {
-                    problem(&mut found, PortProblem::Namespace(error.to_string()));
+                    found.problems.push((
+                        container.id.clone(),
+                        PortProblem::Namespace(error.to_string()),
+                    ));
                     continue;
                 }
             }
@@ -525,11 +675,16 @@ fn match_ports(
                 continue;
             };
             if let Some(port) = by_peer.get(&(bridge, namespace)) {
-                known.entry(container.id.clone()).or_insert(KnownNamespace {
-                    file: identity,
-                    id: namespace,
-                    port: (bridge, port.index),
-                });
+                if !known.contains_key(&container.id) {
+                    known.insert(
+                        container.id.clone(),
+                        KnownNamespace {
+                            sandbox: sandbox.clone(),
+                            id: namespace,
+                            port: (bridge, port.index),
+                        },
+                    );
+                }
                 // Should stale state have two running containers with the address, the
                 // first one gets its port, as it gets the address in the plan (see
                 // `Plan::build`): a port and a MAC of different containers would match
@@ -658,37 +813,24 @@ mod tests {
             links
         }
 
-        /// The ports, with every namespace file the same (device and inode), nothing known
-        /// about namespaces before.
+        /// The ports, nothing known about namespaces before.
         fn ports_of(
             state: &RuntimeState,
             links: &[Link],
             namespace_id: impl FnMut(&Path) -> io::Result<Option<i32>>,
         ) -> Ports {
-            match_ports(
-                state,
-                links,
-                &mut HashMap::new(),
-                |_| Ok((1, 2)),
-                namespace_id,
-            )
+            match_ports(state, links, &mut HashMap::new(), namespace_id)
         }
 
         #[test]
         fn finds_the_port_of_a_restarted_container_by_its_new_namespace_id() {
-            // The container is restarted: its new namespace gets the old one's inode, and
-            // so the same namespace file, but another ID. Its old port is gone, and the
-            // old namespace's ID is another container's now.
+            // The container is restarted: its new namespace has another ID, while the old
+            // namespace's ID is another container's now. Its old port is gone. (Docker
+            // gives it another namespace file, but the same one must work too.)
             let address = test_support::ip("172.18.0.2");
             let mut known = HashMap::new();
             let before = bridge_with(&[link(7, "veth-old", Some(1), Some(4))]);
-            let found = match_ports(
-                &state(),
-                &before,
-                &mut known,
-                |_| Ok((1, 2)),
-                |_| Ok(Some(4)),
-            );
+            let found = match_ports(&state(), &before, &mut known, |_| Ok(Some(4)));
             assert_eq!(
                 found.ports.get(&address).map(|port| port.name.as_str()),
                 Some("veth-old")
@@ -697,13 +839,7 @@ mod tests {
                 link(8, "veth-other", Some(1), Some(4)),
                 link(9, "veth-new", Some(1), Some(5)),
             ]);
-            let found = match_ports(
-                &state(),
-                &after,
-                &mut known,
-                |_| Ok((1, 2)),
-                |_| Ok(Some(5)),
-            );
+            let found = match_ports(&state(), &after, &mut known, |_| Ok(Some(5)));
             assert_eq!(
                 found.ports.get(&address).map(|port| port.name.as_str()),
                 Some("veth-new")
@@ -714,92 +850,63 @@ mod tests {
         #[test]
         fn asks_for_a_namespace_id_only_when_the_namespace_may_be_another() {
             let address = test_support::ip("172.18.0.2");
+            let with_sandbox = |sandbox: &str| {
+                let mut state = state();
+                let mut app = state.containers().get("a").cloned().expect("app");
+                app.sandbox = Some(sandbox.to_string());
+                state.apply_action(RuntimeStateAction::CreateContainer {
+                    container: Box::new(app),
+                });
+                state
+            };
             let mut known = HashMap::new();
             let mut asked = 0;
-            let mut find = |state: &RuntimeState, links: &[Link], file: (u64, u64), id: i32| {
-                let found = match_ports(
-                    state,
-                    links,
-                    &mut known,
-                    |_| Ok(file),
-                    |_| {
-                        asked += 1;
-                        Ok(Some(id))
-                    },
-                );
+            let mut find = |state: &RuntimeState, links: &[Link], id: i32| {
+                let found = match_ports(state, links, &mut known, |_| {
+                    asked += 1;
+                    Ok(Some(id))
+                });
                 found.ports.get(&address).map(|port| port.name.clone())
             };
             let links = bridge_with(&[link(7, "veth-app", Some(1), Some(4))]);
-            assert_eq!(
-                find(&state(), &links, (1, 2), 4).as_deref(),
-                Some("veth-app")
-            );
+            assert_eq!(find(&state(), &links, 4).as_deref(), Some("veth-app"));
             // The same file, and the port found by its ID is still there: nothing to ask.
-            assert_eq!(
-                find(&state(), &links, (1, 2), 4).as_deref(),
-                Some("veth-app")
-            );
-            assert_eq!(
-                find(&state(), &links, (1, 2), 4).as_deref(),
-                Some("veth-app")
-            );
-            // Another file (the namespace was gone, and Docker made a new one).
-            assert_eq!(
-                find(&state(), &links, (1, 3), 4).as_deref(),
-                Some("veth-app")
-            );
-            // The same file, but the port is another (a restart, the namespace's inode
-            // reused): asked again, the new namespace with the same ID.
+            assert_eq!(find(&state(), &links, 4).as_deref(), Some("veth-app"));
+            assert_eq!(find(&state(), &links, 4).as_deref(), Some("veth-app"));
+            // Another file (Docker started it again, or reported the file of the
+            // namespace found from its process).
+            let moved = with_sandbox("/ns/app-2");
+            assert_eq!(find(&moved, &links, 4).as_deref(), Some("veth-app"));
+            assert_eq!(find(&moved, &links, 4).as_deref(), Some("veth-app"));
+            // The same file, but the port is another: asked again.
             let restarted = bridge_with(&[link(8, "veth-new", Some(1), Some(4))]);
-            assert_eq!(
-                find(&state(), &restarted, (1, 3), 4).as_deref(),
-                Some("veth-new")
-            );
-            assert_eq!(
-                find(&state(), &restarted, (1, 3), 4).as_deref(),
-                Some("veth-new")
-            );
+            assert_eq!(find(&moved, &restarted, 4).as_deref(), Some("veth-new"));
+            assert_eq!(find(&moved, &restarted, 4).as_deref(), Some("veth-new"));
             // The port's peer is now in another namespace than the one with the ID.
-            let moved = bridge_with(&[link(8, "veth-new", Some(1), Some(6))]);
-            assert_eq!(
-                find(&state(), &moved, (1, 3), 6).as_deref(),
-                Some("veth-new")
-            );
+            let elsewhere = bridge_with(&[link(8, "veth-new", Some(1), Some(6))]);
+            assert_eq!(find(&moved, &elsewhere, 6).as_deref(), Some("veth-new"));
             // No port: nothing to tell the namespace by, asked every time.
             let none = bridge_with(&[]);
-            assert_eq!(find(&state(), &none, (1, 3), 6), None);
-            assert_eq!(find(&state(), &none, (1, 3), 6), None);
-            assert_eq!(
-                find(&state(), &moved, (1, 3), 6).as_deref(),
-                Some("veth-new")
-            );
+            assert_eq!(find(&moved, &none, 6), None);
+            assert_eq!(find(&moved, &none, 6), None);
+            assert_eq!(find(&moved, &elsewhere, 6).as_deref(), Some("veth-new"));
             // A removed container is forgotten.
-            assert_eq!(find(&RuntimeState::default(), &moved, (1, 3), 6), None);
+            assert_eq!(find(&RuntimeState::default(), &elsewhere, 6), None);
             drop(find);
             assert_eq!(asked, 7);
             assert!(known.is_empty());
         }
 
         #[test]
-        fn a_container_whose_namespace_file_is_gone_is_stopping() {
+        fn a_container_whose_port_is_gone_with_its_namespace_is_stopping() {
             let address = test_support::ip("172.18.0.2");
             let mut known = HashMap::new();
             let links = bridge_with(&[link(7, "veth-app", Some(1), Some(4))]);
-            match_ports(
-                &state(),
-                &links,
-                &mut known,
-                |_| Ok((1, 2)),
-                |_| Ok(Some(4)),
-            );
+            match_ports(&state(), &links, &mut known, |_| Ok(Some(4)));
             assert_eq!(known.len(), 1);
-            let found = match_ports(
-                &state(),
-                &links,
-                &mut known,
-                |_| Err(io::Error::from(io::ErrorKind::NotFound)),
-                |_| panic!("not asked: there is no namespace"),
-            );
+            let found = match_ports(&state(), &bridge_with(&[]), &mut known, |_| {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            });
             assert!(found.ports.is_empty());
             assert_eq!(found.absent, HashSet::from([address]));
             assert_eq!(
@@ -975,6 +1082,92 @@ mod tests {
         ]
         .concat();
         assert_eq!(bridge_ports(&buffer), [7]);
+    }
+
+    #[test]
+    fn keeps_interfaces_as_their_changes_report_them() {
+        /// A report of interface `index` in `family`, with `attributes`.
+        fn report(family: u8, index: u32, attributes: &[(u16, &[u8])]) -> Vec<u8> {
+            let mut body = vec![0_u8; IFINFOMSG_LEN];
+            body[0] = family;
+            body.splice(4..8, index.to_ne_bytes());
+            for (kind, value) in attributes {
+                body.extend(attribute(*kind, value));
+            }
+            body
+        }
+        const AF_BRIDGE: u8 = 7;
+        let mut links = BTreeMap::new();
+        // Docker makes a veth pair on the host, attaches one end to the bridge...
+        let port = |master: Option<u32>, peer: Option<(i32, u32)>| {
+            let mut attributes: Vec<(u16, Vec<u8>)> = vec![(IFLA_IFNAME, b"veth0\0".to_vec())];
+            if let Some(master) = master {
+                attributes.push((IFLA_MASTER, master.to_ne_bytes().to_vec()));
+            }
+            match peer {
+                Some((namespace, index)) => {
+                    attributes.push((IFLA_LINK_NETNSID, namespace.to_ne_bytes().to_vec()));
+                    attributes.push((IFLA_LINK, index.to_ne_bytes().to_vec()));
+                }
+                None => attributes.push((IFLA_LINK, 11_u32.to_ne_bytes().to_vec())),
+            }
+            let attributes: Vec<(u16, &[u8])> = attributes
+                .iter()
+                .map(|(kind, value)| (*kind, value.as_slice()))
+                .collect();
+            report(AF_UNSPEC, 10, &attributes)
+        };
+        apply_change(
+            &mut links,
+            RTM_NEWLINK,
+            &report(AF_UNSPEC, 11, &[(IFLA_IFNAME, b"eth0\0")]),
+        );
+        apply_change(&mut links, RTM_NEWLINK, &port(None, None));
+        apply_change(&mut links, RTM_NEWLINK, &port(Some(3), None));
+        // ...the bridge reports it in its own family, which changes nothing...
+        apply_change(
+            &mut links,
+            RTM_NEWLINK,
+            &report(AF_BRIDGE, 10, &[(IFLA_MASTER, &3_u32.to_ne_bytes())]),
+        );
+        let veth = links.get(&10).expect("veth");
+        assert_eq!(
+            (veth.master, veth.peer_namespace, veth.peer_index),
+            (Some(3), None, Some(11))
+        );
+        // ...and moves the other end into the container's namespace (ID 2, index 4 there):
+        // only that end is reported, as gone from here.
+        apply_change(
+            &mut links,
+            RTM_DELLINK,
+            &report(
+                AF_UNSPEC,
+                11,
+                &[
+                    (IFLA_IFNAME, b"eth0\0"),
+                    (IFLA_NEW_NETNSID, &2_i32.to_ne_bytes()),
+                    (IFLA_NEW_IFINDEX, &4_u32.to_ne_bytes()),
+                ],
+            ),
+        );
+        assert_eq!(links.keys().copied().collect::<Vec<_>>(), [10]);
+        let veth = links.get(&10).expect("veth");
+        assert_eq!(
+            (veth.master, veth.peer_namespace, veth.peer_index),
+            (Some(3), Some(2), Some(4))
+        );
+        // The port comes up, reported with its peer.
+        apply_change(&mut links, RTM_NEWLINK, &port(Some(3), Some((2, 4))));
+        assert_eq!(
+            links.get(&10).map(|link| link.peer_namespace),
+            Some(Some(2))
+        );
+        // Leaving the bridge is reported in the bridge family as a deletion: still there.
+        apply_change(&mut links, RTM_DELLINK, &report(AF_BRIDGE, 10, &[]));
+        assert!(links.contains_key(&10));
+        // Gone.
+        apply_change(&mut links, RTM_DELLINK, &port(Some(3), Some((2, 4))));
+        assert!(links.is_empty());
     }
 
     #[test]
