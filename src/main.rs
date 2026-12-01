@@ -558,8 +558,7 @@ fn apply_retry(failures: u32) -> Option<Duration> {
 impl Applier {
     fn apply(&mut self, state: &mut RuntimeState) -> Result<(), MainError> {
         let started = Instant::now();
-        // Looked at on every update, so changes to the host's DNS configuration are picked
-        // up.
+        // Read again if it changed (and wasn't taken in yet), or if it isn't watched.
         self.host_dns.refresh();
         if state.daemon_dns() != self.host_dns.daemon() {
             state.set_daemon_dns(self.host_dns.daemon().to_vec());
@@ -1055,6 +1054,7 @@ fn run(config: &Config) -> Result<(), MainError> {
         refresh_rx,
         resolved_tx,
     );
+    let (host_dns_tx, host_dns_rx) = unbounded::<()>();
     let mut applier = Applier {
         source_hold,
         firewall: Arc::clone(&firewall),
@@ -1070,7 +1070,7 @@ fn run(config: &Config) -> Result<(), MainError> {
         }),
         owners_writer: OwnersWriter::spawn(),
         connections: conntrack::Forgetter::default(),
-        host_dns: host_dns::HostDns::default(),
+        host_dns: host_dns::HostDns::watch(host_dns_tx),
         unobservable_reported: HashSet::new(),
         port_problems: HashSet::new(),
         missing_ports_reported: HashSet::new(),
@@ -1127,6 +1127,15 @@ fn run(config: &Config) -> Result<(), MainError> {
                 // update reports it.
                 while resolved_rx.try_recv().is_ok() {}
                 if let Err(error) = applier.apply(&mut runtime_state) {
+                    error!(%error, "firewall apply failed; continuing");
+                }
+            }
+            recv(host_dns_rx) -> _ => {
+                // The host's DNS configuration changed: the rules follow its servers.
+                while host_dns_rx.try_recv().is_ok() {}
+                if applier.host_dns.refresh()
+                    && let Err(error) = applier.apply(&mut runtime_state)
+                {
                     error!(%error, "firewall apply failed; continuing");
                 }
             }
