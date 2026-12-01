@@ -13,6 +13,7 @@
 //! grace an address DNS no longer returns gets: DNS answers with a different subset of a
 //! pool at every lookup, so an address missing from an answer isn't necessarily stale.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
@@ -188,7 +189,7 @@ pub struct HostAddresses<R> {
     lookups: HashMap<String, Lookups>,
     /// Addresses from DNS answers and when they stop being allowed, by container name and
     /// hostname.
-    observed: HashMap<(String, String), HashMap<IpAddr, Instant>>,
+    observed: HashMap<String, HashMap<String, HashMap<IpAddr, Instant>>>,
 }
 
 impl<R> HostAddresses<R>
@@ -222,13 +223,19 @@ where
         hold: Duration,
         now: Instant,
     ) -> Option<Duration> {
-        let host = normalize(host);
+        let host = normalized(host);
         // A TTL can say 68 years; past the longest hold it says nothing useful.
         let expires = now + ttl.min(MAX_HOLD).max(hold);
-        let addresses = self
-            .observed
-            .entry((container.to_string(), host.clone()))
-            .or_default();
+        let hosts = if let Some(hosts) = self.observed.get_mut(container) {
+            hosts
+        } else {
+            self.observed.entry(container.to_string()).or_default()
+        };
+        let addresses = if let Some(addresses) = hosts.get_mut(host.as_ref()) {
+            addresses
+        } else {
+            hosts.entry(host.to_string()).or_default()
+        };
         if addresses.len() >= MAX_ADDRESSES_PER_HOST && !addresses.contains_key(&address) {
             addresses.retain(|_, expires| *expires > now);
             if addresses.len() >= MAX_ADDRESSES_PER_HOST {
@@ -253,7 +260,8 @@ where
     ) -> Duration {
         let observed = self
             .observed
-            .get(&(container.to_string(), host.to_string()))
+            .get(container)
+            .and_then(|hosts| hosts.get(host))
             .and_then(|addresses| addresses.get(&address).copied());
         let looked_up = self.lookups.get(host).and_then(|lookups| {
             lookups
@@ -279,7 +287,7 @@ where
         now: Instant,
     ) -> bool {
         !self
-            .remaining(container, &normalize(host), address, hold, now)
+            .remaining(container, &normalized(host), address, hold, now)
             .is_zero()
     }
 
@@ -288,9 +296,12 @@ where
     /// their addresses is allowed anymore: a container recreated with the same rules (its
     /// old one gone a moment before) gets them at once, without a lookup of its own.
     pub fn prune(&mut self, now: Instant, longest_hold: Duration, hosts: &HashSet<String>) {
-        self.observed.retain(|_, addresses| {
-            addresses.retain(|_, expires| *expires > now);
-            !addresses.is_empty()
+        self.observed.retain(|_, hosts| {
+            hosts.retain(|_, addresses| {
+                addresses.retain(|_, expires| *expires > now);
+                !addresses.is_empty()
+            });
+            !hosts.is_empty()
         });
         self.lookups.retain(|host, lookups| {
             let until = |confirmed| lookups.until(confirmed, longest_hold);
@@ -391,29 +402,32 @@ where
         hold: Duration,
         now: Instant,
     ) -> Vec<(IpAddr, Duration)> {
-        let host = normalize(host);
-        let mut addresses: HashMap<IpAddr, Instant> = self
+        let host = normalized(host);
+        let mut addresses: Vec<(IpAddr, Instant)> = Vec::new();
+        if let Some(observed) = self
             .observed
-            .get_mut(&(container.to_string(), host.clone()))
-            .map(|observed| {
-                observed.retain(|_, expires| *expires > now);
-                observed.clone()
-            })
-            .unwrap_or_default();
-        let lookups = self.lookups.get(&host);
-        for (address, confirmed) in lookups.iter().flat_map(|lookups| &lookups.addresses) {
-            let until = lookups.map_or(*confirmed, |lookups| lookups.until(*confirmed, hold));
-            if until > now {
-                let current = addresses.entry(*address).or_insert(until);
-                *current = (*current).max(until);
-            }
+            .get_mut(container)
+            .and_then(|hosts| hosts.get_mut(host.as_ref()))
+        {
+            observed.retain(|_, expires| *expires > now);
+            addresses.extend(observed.iter().map(|(address, until)| (*address, *until)));
         }
-        let mut addresses: Vec<_> = addresses
-            .into_iter()
-            .map(|(address, expires)| (address, expires.saturating_duration_since(now)))
-            .collect();
-        addresses.sort_unstable();
+        if let Some(lookups) = self.lookups.get(host.as_ref()) {
+            addresses.extend(
+                lookups
+                    .addresses
+                    .iter()
+                    .map(|(address, confirmed)| (*address, lookups.until(*confirmed, hold)))
+                    .filter(|(_, until)| *until > now),
+            );
+        }
+        // Each address once, for as long as the longest of what allows it.
+        addresses.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        addresses.dedup_by_key(|(address, _)| *address);
         addresses
+            .into_iter()
+            .map(|(address, until)| (address, until.saturating_duration_since(now)))
+            .collect()
     }
 }
 
@@ -442,7 +456,17 @@ where
 /// Lower case without the trailing dot of fully qualified names.
 #[must_use]
 pub fn normalize(name: &str) -> String {
-    name.trim_end_matches('.').to_ascii_lowercase()
+    normalized(name).into_owned()
+}
+
+/// [`normalize`], borrowing `name` when it is already.
+fn normalized(name: &str) -> Cow<'_, str> {
+    let name = name.trim_end_matches('.');
+    if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
+    }
 }
 
 #[cfg(test)]
