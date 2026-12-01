@@ -586,6 +586,7 @@ impl Applier {
                 |plan| directory.expect(plan),
             )
         };
+        self.save_owners();
         match result {
             Ok(Update {
                 plan,
@@ -654,6 +655,11 @@ impl Applier {
         if let Err(error) = self.connections.forget(&reassigned) {
             warn!(%error, "can't forget the tracked connections of reassigned addresses; a container that got a removed container's address may keep using its connections");
         }
+    }
+
+    /// Save who container addresses belong to, once the rules are in place: nothing of an
+    /// update waits for the file.
+    fn save_owners(&mut self) {
         if let Err(error) = self.owners.save() {
             warn!(%error, "can't save who container addresses belong to; a container that gets a removed container's address while Portcullis isn't running may keep using its connections");
         }
