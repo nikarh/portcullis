@@ -967,6 +967,51 @@ mod tests {
         }
 
         #[test]
+        fn asks_for_the_namespace_id_again_when_the_kernel_reports_a_new_port() {
+            /// A report of veth `index` on bridge 1 with its peer in namespace 4.
+            fn port(index: u32) -> Vec<u8> {
+                use crate::nfnetlink::attribute;
+                let mut body = vec![0_u8; IFINFOMSG_LEN];
+                body.splice(4..8, index.to_ne_bytes());
+                body.extend(attribute(IFLA_IFNAME, format!("veth{index}\0").as_bytes()));
+                body.extend(attribute(IFLA_MASTER, &1_u32.to_ne_bytes()));
+                body.extend(attribute(IFLA_LINK_NETNSID, &4_i32.to_ne_bytes()));
+                body.extend(attribute(IFLA_LINK, &2_u32.to_ne_bytes()));
+                body.extend(attribute(
+                    IFLA_LINKINFO,
+                    &attribute(IFLA_INFO_KIND, b"veth\0"),
+                ));
+                body
+            }
+            let address = test_support::ip("172.18.0.2");
+            let mut links: BTreeMap<u32, Link> = bridge_with(&[])
+                .into_iter()
+                .map(|link| (link.index, link))
+                .collect();
+            let mut known = HashMap::new();
+            let asked = std::cell::Cell::new(0);
+            let mut find = |links: &BTreeMap<u32, Link>| {
+                let found = match_ports(&state(), links.values(), &mut known, |_| {
+                    asked.set(asked.get() + 1);
+                    Ok(Some(4))
+                });
+                found.ports.get(&address).map(|port| port.name.clone())
+            };
+            apply_change(&mut links, RTM_NEWLINK, &port(7));
+            assert_eq!(find(&links).as_deref(), Some("veth7"));
+            assert_eq!(find(&links).as_deref(), Some("veth7"));
+            assert_eq!(asked.get(), 1);
+            // The container restarts in a namespace that gets the same ID, with the same
+            // namespace file: its port goes, a new one comes.
+            let mut gone = vec![0_u8; IFINFOMSG_LEN];
+            gone.splice(4..8, 7_u32.to_ne_bytes());
+            apply_change(&mut links, RTM_DELLINK, &gone);
+            apply_change(&mut links, RTM_NEWLINK, &port(9));
+            assert_eq!(find(&links).as_deref(), Some("veth9"));
+            assert_eq!(asked.get(), 2);
+        }
+
+        #[test]
         fn a_container_whose_port_is_gone_with_its_namespace_is_stopping() {
             let address = test_support::ip("172.18.0.2");
             let mut known = HashMap::new();
@@ -1507,6 +1552,125 @@ mod tests {
             (vec![1], SYNC_ATTEMPTS + 1)
         );
         assert!(table.synced);
+    }
+
+    /// Named network namespaces of a test, removed when it ends.
+    struct Namespaces(Vec<String>);
+
+    /// The name of a test's namespace `which`.
+    fn namespace(which: &str) -> String {
+        format!("pc-links-{}-{which}", std::process::id())
+    }
+
+    impl Drop for Namespaces {
+        fn drop(&mut self) {
+            for name in &self.0 {
+                let _ = std::process::Command::new("ip")
+                    .args(["netns", "del", name])
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        }
+    }
+
+    /// Run `ip` with `args`, in the namespace of this thread.
+    fn ip(args: &str) {
+        let status = std::process::Command::new("ip")
+            .args(args.split_whitespace())
+            .status()
+            .expect("ip");
+        assert!(status.success(), "ip {args}");
+    }
+
+    /// The table kept from the kernel's reports is what a listing of the interfaces says,
+    /// after each of the changes Docker makes to a container's port, and others: a VLAN on
+    /// a port, a peer moved on or back, a pair made the other way round, reports lost.
+    #[test]
+    #[ignore = "needs root and iproute2: run in the e2e VM (e2e/kernel.sh)"]
+    fn kernel_keeps_interfaces_as_a_listing_has_them() {
+        std::thread::spawn(|| {
+            nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET)
+                .expect("a network namespace (root only)");
+            let mut names = Namespaces(Vec::new());
+            let (here, a, b) = (namespace("here"), namespace("a"), namespace("b"));
+            names.0.extend([here.clone(), a.clone(), b.clone()]);
+            // This thread's namespace, by name, to move interfaces back to.
+            let thread = std::fs::read_link("/proc/thread-self").expect("thread");
+            let tid = thread
+                .to_str()
+                .and_then(|path| path.rsplit('/').next())
+                .expect("tid")
+                .to_string();
+            ip(&format!("netns attach {here} {tid}"));
+            ip(&format!("netns add {a}"));
+            ip(&format!("netns add {b}"));
+
+            let mut table = LinkTable::open().expect("table");
+            let mut socket = RouteSocket::open().expect("socket");
+            let mut check = |step: &str| {
+                table.refresh(|links| socket.links(links)).expect("refresh");
+                assert!(table.synced, "{step}: not in sync");
+                let mut listed = BTreeMap::new();
+                socket.links(&mut listed).expect("listing");
+                assert_eq!(
+                    table.links().keys().collect::<Vec<_>>(),
+                    listed.keys().collect::<Vec<_>>(),
+                    "{step}"
+                );
+                for (index, link) in &listed {
+                    if link.master.is_some() {
+                        assert_eq!(table.links().get(index), Some(link), "{step}");
+                    }
+                }
+            };
+            check("start");
+            ip("link add br0 type bridge");
+            ip("link set br0 up");
+            ip("link add va type veth peer name vb");
+            ip("link set va master br0");
+            check("pair made, one end on the bridge");
+            ip(&format!("link set vb netns {a}"));
+            check("peer moved into a namespace");
+            ip("link set va up");
+            ip(&format!("-n {a} link set vb up"));
+            check("both ends up");
+            ip("link add link va name va.5 type vlan id 5");
+            check("a VLAN on the port");
+            ip("link del va.5");
+            check("the VLAN gone");
+            ip(&format!("-n {a} link set vb netns {b}"));
+            ip(&format!("-n {b} link set vb up"));
+            check("peer moved on to another namespace");
+            ip(&format!("-n {b} link set vb netns {here}"));
+            check("peer back");
+            ip(&format!("link set vb netns {a}"));
+            ip(&format!("-n {a} link set vb up"));
+            check("peer away again");
+            ip(&format!("netns del {a}"));
+            check("its namespace gone");
+            // Made the other way round: the end that stays here is registered first.
+            ip("link add vd type veth peer name vc");
+            ip(&format!("link set vd netns {b}"));
+            ip("link set vc master br0");
+            check("pair made the other way round");
+            // Many changes without reading their reports: some are lost.
+            let batch = std::env::temp_dir().join(format!("pc-links-{}.ip", std::process::id()));
+            let mut commands = String::new();
+            for index in 0..300 {
+                let _ = std::fmt::Write::write_fmt(
+                    &mut commands,
+                    format_args!("link add d{index} type dummy\n"),
+                );
+            }
+            std::fs::write(&batch, commands).expect("batch");
+            ip(&format!("-batch {}", batch.display()));
+            let _ = std::fs::remove_file(&batch);
+            check("300 interfaces made at once");
+            ip("link del br0");
+            check("bridge gone");
+        })
+        .join()
+        .expect("the namespace's thread");
     }
 
     #[test]

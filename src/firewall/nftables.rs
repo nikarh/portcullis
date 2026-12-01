@@ -3746,19 +3746,125 @@ mod tests {
         state
     }
 
+    /// `latency_state(count)`, and every third container also has an IPv6 address, from the
+    /// same port: two sources put that port into the sets of ports.
+    fn dual_stack_state(count: usize) -> RuntimeState {
+        use crate::model::{BridgePort, RuntimeStateAction};
+        let mut all = latency_state(count);
+        all.apply_action(RuntimeStateAction::UpsertNetwork {
+            network: crate::model::Network {
+                id: "net6".into(),
+                name: "net6".to_string(),
+                subnet: test_support::net("fd00:6::/64"),
+                gateway: Some(test_support::ip("fd00:6::1")),
+                ipv6: true,
+                bridge: "br-net6".to_string(),
+                monitor: false,
+            },
+        });
+        let mut dual: HashMap<IpAddr, BridgePort> = HashMap::new();
+        let containers: Vec<_> = all.containers().values().cloned().collect();
+        for (index, mut container) in containers.into_iter().enumerate() {
+            if index % 3 != 0 {
+                continue;
+            }
+            let Some(port) = container.attachments.first().and_then(|attachment| {
+                all.port(attachment.ip_address)
+                    .known()
+                    .map(|port| (*port).clone())
+            }) else {
+                continue;
+            };
+            let address = test_support::ip(&format!("fd00:6::{:x}", index + 2));
+            container.attachments.push(crate::model::NetworkAttachment {
+                network_id: "net6".into(),
+                ip_address: address,
+                mac_address: None,
+                aliases: Vec::new(),
+            });
+            dual.insert(address, port);
+            all.apply_action(RuntimeStateAction::CreateContainer {
+                container: Box::new(container),
+            });
+        }
+        let mut known: HashMap<IpAddr, BridgePort> = all
+            .containers()
+            .values()
+            .flat_map(|container| &container.attachments)
+            .filter_map(|attachment| {
+                all.port(attachment.ip_address)
+                    .known()
+                    .map(|port| (attachment.ip_address, (*port).clone()))
+            })
+            .collect();
+        known.extend(dual);
+        all.set_ports(known, HashSet::new());
+        all
+    }
+
+    /// One random change of `state`, to container `id` (as `all` has it) or to all of them;
+    /// `next(n)` is a random number below `n`. Returns whether monitor mode is to change.
+    fn change_at_random(
+        state: &mut RuntimeState,
+        all: &RuntimeState,
+        id: &crate::model::ContainerId,
+        ports: &HashMap<IpAddr, crate::model::BridgePort>,
+        next: &mut impl FnMut(usize) -> usize,
+    ) -> bool {
+        use crate::model::{ConnectionLimit, RuntimeStateAction};
+        match next(6) {
+            0 => {
+                state.apply_action(RuntimeStateAction::RemoveContainer {
+                    container_id: id.clone(),
+                });
+            }
+            1 => {
+                if let Some(container) = all.containers().get(id) {
+                    let mut container = container.clone();
+                    container.policy.connection_limit = match next(3) {
+                        0 => ConnectionLimit::Default,
+                        1 => ConnectionLimit::Unlimited,
+                        _ => ConnectionLimit::At(50 + u32::try_from(next(2)).expect("n")),
+                    };
+                    container.policy.new_connection_rate = (next(2) == 0).then_some(20);
+                    if next(2) == 0 {
+                        container.policy.domains = Some(Vec::new());
+                    }
+                    state.apply_action(RuntimeStateAction::CreateContainer {
+                        container: Box::new(container),
+                    });
+                }
+            }
+            2 => {
+                let known = ports
+                    .iter()
+                    .filter(|_| next(4) != 0)
+                    .map(|(address, port)| (*address, port.clone()))
+                    .collect();
+                state.set_ports(known, HashSet::new());
+            }
+            3 => return true,
+            4 => {
+                state.quarantine(id);
+            }
+            _ => {}
+        }
+        false
+    }
+
     /// Set elements kept from update to update (`SetElements::update`) are those built from
     /// scratch for each plan, and the changes each update writes take the sets from what the
     /// last one wrote to them: over random steps of containers coming and going, ports
     /// becoming known, monitor mode, limits and quarantine.
     #[test]
     fn keeps_set_elements_as_they_would_be_from_scratch() {
-        use crate::model::{BridgePort, ConnectionLimit, RuntimeStateAction};
+        use crate::model::BridgePort;
         let options = Options {
             connection_limit: Some(100),
             dns_query_queue: Some(9),
             ..OPTIONS
         };
-        let all = latency_state(40);
+        let all = dual_stack_state(40);
         let ids: Vec<_> = all.containers().keys().cloned().collect();
         let ports: HashMap<IpAddr, BridgePort> = all
             .containers()
@@ -3782,45 +3888,11 @@ mod tests {
         let mut kept = SetElements::default();
         // What the sets hold, as the changes written leave them.
         let mut sets: BTreeMap<ElementSet, BTreeSet<Element>> = BTreeMap::new();
+        // Whether an element was put in by more than one source at some step.
+        let mut shared = false;
         for step in 0..400 {
             let id = &ids[next(ids.len())];
-            match next(6) {
-                0 => {
-                    state.apply_action(RuntimeStateAction::RemoveContainer {
-                        container_id: id.clone(),
-                    });
-                }
-                1 => {
-                    if let Some(container) = all.containers().get(id) {
-                        let mut container = container.clone();
-                        container.policy.connection_limit = match next(3) {
-                            0 => ConnectionLimit::Default,
-                            1 => ConnectionLimit::Unlimited,
-                            _ => ConnectionLimit::At(50 + u32::try_from(next(2)).expect("n")),
-                        };
-                        container.policy.new_connection_rate = (next(2) == 0).then_some(20);
-                        if next(2) == 0 {
-                            container.policy.domains = Some(Vec::new());
-                        }
-                        state.apply_action(RuntimeStateAction::CreateContainer {
-                            container: Box::new(container),
-                        });
-                    }
-                }
-                2 => {
-                    let known = ports
-                        .iter()
-                        .filter(|_| next(4) != 0)
-                        .map(|(address, port)| (*address, port.clone()))
-                        .collect();
-                    state.set_ports(known, HashSet::new());
-                }
-                3 => monitor_all = !monitor_all,
-                4 => {
-                    state.quarantine(id);
-                }
-                _ => {}
-            }
+            monitor_all ^= change_at_random(&mut state, &all, id, &ports, &mut next);
             let plan = Plan::build(&state, &mut MockResolver::default(), &[], monitor_all);
             slots = Slots::assign(&plan, &slots);
             let slot_of: Vec<usize> = plan.sources.iter().map(|source| slots.of(source)).collect();
@@ -3851,7 +3923,12 @@ mod tests {
                 .map(|(set, elements)| (*set, elements.keys().copied().collect()))
                 .collect();
             assert_eq!(sets, counted, "step {step}");
+            shared |= kept
+                .counts
+                .values()
+                .any(|elements| elements.values().any(|count| *count > 1));
         }
+        assert!(shared, "no element was put in by two sources");
     }
 
     /// How long planning, and planning and rendering, an update that adds a container to

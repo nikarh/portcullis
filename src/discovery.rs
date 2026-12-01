@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
 use nix::errno::Errno;
-use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify, WatchDescriptor};
+use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify, InotifyEvent, WatchDescriptor};
 use serde::Deserialize;
 use tracing::debug;
 
@@ -389,57 +389,18 @@ impl CgroupScopes {
     /// Take in the reports of cgroups created and removed since the last time, or list the
     /// watched parents if reports were lost.
     fn refresh(&mut self) {
-        if let Some(watch) = &self.watch {
-            loop {
-                let events = match watch.read_events() {
-                    Ok(events) => events,
-                    Err(Errno::EAGAIN) => break,
-                    Err(error) => {
-                        debug!(%error, "can't read reports of containers' cgroups; listing them");
-                        self.synced = false;
-                        break;
-                    }
-                };
-                for event in events {
-                    if event.mask.contains(AddWatchFlags::IN_Q_OVERFLOW) {
-                        self.synced = false;
-                        continue;
-                    }
-                    let Some(&(_, parent)) = self
-                        .watched
-                        .iter()
-                        .find(|(descriptor, _)| *descriptor == event.wd)
-                    else {
-                        continue;
-                    };
-                    if event.mask.contains(AddWatchFlags::IN_IGNORED) {
-                        // The parent is gone: it is listed every time from now on.
-                        self.watched
-                            .retain(|(descriptor, _)| *descriptor != event.wd);
-                        self.synced = false;
-                        continue;
-                    }
-                    let Some(name) = event.name.as_deref().and_then(|name| name.to_str()) else {
-                        continue;
-                    };
-                    let Some(id) = scope_id(parent, name) else {
-                        continue;
-                    };
-                    if event
-                        .mask
-                        .intersects(AddWatchFlags::IN_CREATE | AddWatchFlags::IN_MOVED_TO)
-                    {
-                        let Some((directory, _, _)) = PARENTS.get(parent) else {
-                            continue;
-                        };
-                        let path = self.root.join(directory).join(name);
-                        if let Ok(metadata) = fs::metadata(&path) {
-                            self.scopes.insert(id.to_string(), (path, metadata.ino()));
-                        }
-                    } else {
-                        self.scopes.remove(id);
-                    }
+        while let Some(watch) = &self.watch {
+            let events = match watch.read_events() {
+                Ok(events) => events,
+                Err(Errno::EAGAIN) => break,
+                Err(error) => {
+                    debug!(%error, "can't read reports of containers' cgroups; listing them");
+                    self.synced = false;
+                    break;
                 }
+            };
+            for event in &events {
+                self.take_in(event);
             }
         }
         if !self.synced {
@@ -452,6 +413,48 @@ impl CgroupScopes {
                 .map(|(id, path, inode)| (id, (path, inode)))
                 .collect();
             self.synced = true;
+        }
+    }
+
+    /// Take in one report of a cgroup created or removed, or of reports lost.
+    fn take_in(&mut self, event: &InotifyEvent) {
+        if event.mask.contains(AddWatchFlags::IN_Q_OVERFLOW) {
+            self.synced = false;
+            return;
+        }
+        let Some(&(_, parent)) = self
+            .watched
+            .iter()
+            .find(|(descriptor, _)| *descriptor == event.wd)
+        else {
+            return;
+        };
+        if event.mask.contains(AddWatchFlags::IN_IGNORED) {
+            // The parent is gone: it is listed every time from now on.
+            self.watched
+                .retain(|(descriptor, _)| *descriptor != event.wd);
+            self.synced = false;
+            return;
+        }
+        let Some(name) = event.name.as_deref().and_then(|name| name.to_str()) else {
+            return;
+        };
+        let Some(id) = scope_id(parent, name) else {
+            return;
+        };
+        if event
+            .mask
+            .intersects(AddWatchFlags::IN_CREATE | AddWatchFlags::IN_MOVED_TO)
+        {
+            let Some((directory, _, _)) = PARENTS.get(parent) else {
+                return;
+            };
+            let path = self.root.join(directory).join(name);
+            if let Ok(metadata) = fs::metadata(&path) {
+                self.scopes.insert(id.to_string(), (path, metadata.ino()));
+            }
+        } else {
+            self.scopes.remove(id);
         }
     }
 
@@ -630,14 +633,27 @@ mod tests {
         fs::create_dir_all(root.join("docker").join("c".repeat(64))).expect("dirs");
         scopes.refresh();
         assert_eq!(ids(&scopes), ["b", "c"]);
-        // Reports lost (as after `IN_Q_OVERFLOW`): listed again.
+        // Reports lost (`IN_Q_OVERFLOW`): listed again. Here, a cgroup whose report the
+        // table didn't take in.
         fs::create_dir(
             root.join("system.slice")
                 .join(format!("docker-{}.scope", "d".repeat(64))),
         )
         .expect("dir");
-        scopes.scopes.clear();
-        scopes.synced = false;
+        scopes.refresh();
+        scopes.scopes.remove(&"d".repeat(64));
+        assert_eq!(ids(&scopes), ["b", "c"]);
+        let descriptor = scopes
+            .watched
+            .first()
+            .map(|(descriptor, _)| *descriptor)
+            .expect("watched");
+        scopes.take_in(&InotifyEvent {
+            wd: descriptor,
+            mask: AddWatchFlags::IN_Q_OVERFLOW,
+            cookie: 0,
+            name: None,
+        });
         scopes.refresh();
         assert_eq!(ids(&scopes), ["b", "c", "d"]);
         // The watched parent goes away (`IN_IGNORED`): from then on it is listed every time,
