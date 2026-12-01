@@ -137,13 +137,15 @@ impl Discovery {
             debug!(port = %link.name, "the container's interface has no address on its network yet");
             return Ok(None);
         };
-        let Some((id, pid)) = self.container_in(namespace) else {
+        let Some((id, pid, host_config)) = self.container_in(namespace) else {
             debug!(port = %link.name, "no container process in the port's namespace yet");
             return Ok(None);
         };
-        let directory = self.docker_root.join("containers").join(&id);
-        let file: ContainerFile = read_json(&directory.join("config.v2.json"))?;
-        let host_config: DockerHostConfig = read_json(&directory.join("hostconfig.json"))?;
+        let host_config = host_config?;
+        let mut path = self.docker_root.join("containers");
+        path.push(&id);
+        path.push("config.v2.json");
+        let file: ContainerFile = read_json(&path)?;
         let aliases = file
             .network_settings
             .and_then(|settings| settings.networks)
@@ -175,10 +177,13 @@ impl Discovery {
         }))
     }
 
-    /// The container (ID, and one of its processes) whose network namespace has ID
-    /// `namespace` here. Containers that share another container's namespace
-    /// (`network_mode: container:...`) are skipped: the namespace is that one's.
-    fn container_in(&mut self, namespace: i32) -> Option<(String, u32)> {
+    /// The container (ID, one of its processes, and its `hostconfig.json`) whose network
+    /// namespace has ID `namespace` here. Containers that share another container's
+    /// namespace (`network_mode: container:...`) are skipped: the namespace is that one's.
+    fn container_in(
+        &mut self,
+        namespace: i32,
+    ) -> Option<(String, u32, io::Result<DockerHostConfig>)> {
         let links = &mut self.links;
         let docker_root = &self.docker_root;
         find_in_scopes(
@@ -195,15 +200,17 @@ impl Discovery {
                 Some((pid, found))
             },
             |id| {
-                read_json::<DockerHostConfig>(
-                    &docker_root
-                        .join("containers")
-                        .join(id)
-                        .join("hostconfig.json"),
-                )
-                .ok()
-                .and_then(|config| config.network_mode)
-                .is_some_and(|mode| mode.starts_with("container:"))
+                let mut path = docker_root.join("containers");
+                path.push(id);
+                path.push("hostconfig.json");
+                let config = read_json::<DockerHostConfig>(&path);
+                let shared = config.as_ref().is_ok_and(|config| {
+                    config
+                        .network_mode
+                        .as_deref()
+                        .is_some_and(|mode| mode.starts_with("container:"))
+                });
+                (!shared).then_some(config)
             },
         )
     }
@@ -211,19 +218,20 @@ impl Discovery {
 
 /// Of the containers' cgroups `scopes` (ID, directory, inode), the one whose processes
 /// (`process` tells one, and its namespace ID) are in `namespace`, and that doesn't share
-/// another container's namespace (`shared`).
+/// another container's namespace (`owner` tells what it read to tell, `None` for a
+/// container that shares it).
 ///
 /// Each cgroup is looked into once: `known` remembers the namespace of each, and a cgroup
 /// found to be in another namespace before is skipped while it stays the same cgroup (a
 /// container that starts again gets a new one). So only the cgroups of containers that
 /// started since the last search are looked into, not all of them, every time.
-fn find_in_scopes(
+fn find_in_scopes<T>(
     scopes: &[(String, PathBuf, u64)],
     known: &mut HashMap<String, KnownScope>,
     namespace: i32,
     mut process: impl FnMut(&Path) -> Option<(u32, i32)>,
-    mut shared: impl FnMut(&str) -> bool,
-) -> Option<(String, u32)> {
+    mut owner: impl FnMut(&str) -> Option<T>,
+) -> Option<(String, u32, T)> {
     let present: HashSet<&str> = scopes.iter().map(|(id, _, _)| id.as_str()).collect();
     known.retain(|id, _| present.contains(id.as_str()));
     let mut seen = HashSet::new();
@@ -248,8 +256,10 @@ fn find_in_scopes(
                 namespace: found,
             },
         );
-        if found == namespace && !shared(id) {
-            return Some((id.clone(), pid));
+        if found == namespace
+            && let Some(owner) = owner(id)
+        {
+            return Some((id.clone(), pid, owner));
         }
     }
     None
@@ -359,9 +369,9 @@ mod tests {
                     };
                     Some((10, namespace))
                 },
-                |_| false,
+                |_| Some(()),
             )
-            .map(|(id, _)| id[..1].to_string())
+            .map(|(id, _, ())| id[..1].to_string())
         };
         let scopes = [scope("a", 1), scope("b", 2)];
         assert_eq!(find(&scopes, &mut known, 2).as_deref(), Some("b"));
@@ -379,7 +389,7 @@ mod tests {
         let names: Vec<_> = looked.iter().filter_map(|path| path.to_str()).collect();
         assert_eq!(names, ["a", "b", "c", "a", "a"]);
         // Removed containers are forgotten.
-        find_in_scopes(&[scope("b", 2)], &mut known, 9, |_| None, |_| false);
+        find_in_scopes(&[scope("b", 2)], &mut known, 9, |_| None, |_| Some(()));
         assert_eq!(known.keys().map(|id| &id[..1]).collect::<Vec<_>>(), ["b"]);
     }
 
