@@ -1592,8 +1592,11 @@ impl std::hash::Hasher for FxHasher {
         self.add(value as u64);
     }
 
+    /// Rotated, as rustc-hash 2 does: after the last multiply, the low bits depend only on the
+    /// low bits of what was hashed (an IPv4 address's first octets), and the table picks the
+    /// bucket from the low bits.
     fn finish(&self) -> u64 {
-        self.0
+        self.0.rotate_left(26)
     }
 }
 
@@ -4574,6 +4577,23 @@ add chain bridge portcullis arp_check_monitor
             last.contains("delete set bridge portcullis ports_conns100\n"),
             "{last}"
         );
+    }
+
+    #[test]
+    fn spreads_the_addresses_of_a_network_over_the_low_bits_of_their_hashes() {
+        use std::hash::BuildHasher as _;
+        let hasher = FastHash::default();
+        for network in ["172.18.0.0", "10.200.0.0"] {
+            let base = u32::from(network.parse::<std::net::Ipv4Addr>().expect("network"));
+            let buckets: HashSet<u64> = (0..2000)
+                .map(|offset| {
+                    let address = IpAddr::from(std::net::Ipv4Addr::from(base + offset));
+                    hasher.hash_one(address) & 0xfff
+                })
+                .collect();
+            // 2000 addresses in 4096 buckets: about 1590 distinct ones if spread evenly.
+            assert!(buckets.len() > 1400, "{network}: {} buckets", buckets.len());
+        }
     }
 
     #[test]
