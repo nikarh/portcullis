@@ -25,7 +25,7 @@ use super::ruleset::{
     Batch, Chain, Command, CtState, Element, Expr, Key, KeyType, Object, Part, SetDecl, SetFlags,
     Stateful, TABLE_NAME, Table, Value, Verdict,
 };
-use crate::dns::{HostResolver, MAX_ADDRESSES_PER_HOST};
+use crate::dns::HostResolver;
 use crate::model::{
     ConnectionLimit, ContainerName, MacAddress, PortState, Protocol, RuntimeState, Service,
 };
@@ -2619,15 +2619,17 @@ impl HostSetUpdate<'_> {
                 written
             }
             _ => {
-                // Bounded in the kernel too: addresses are added from DNS answers between
-                // updates.
+                // Without a size, which the kernel would allocate room for up front (a
+                // hash table for 8192 addresses is 256 KiB): it grows the set's table as
+                // addresses come. How many a container gets for a hostname is bounded
+                // before they reach the kernel (`MAX_ADDRESSES_PER_HOST`).
                 let decl = SetDecl {
                     name: Cow::Owned(name.clone()),
                     flags: SetFlags {
                         dynamic: false,
                         timeout: true,
                     },
-                    size: Some(HOST_SET_SIZE),
+                    size: None,
                     ..SetDecl::set(
                         Table::Inet,
                         "",
@@ -2714,11 +2716,6 @@ where
             .collect(),
     );
 }
-
-/// Room in a hostname set: the addresses a container may learn for a hostname, and those
-/// Portcullis resolves itself.
-#[allow(clippy::cast_possible_truncation)]
-const HOST_SET_SIZE: u32 = MAX_ADDRESSES_PER_HOST as u32 * 2;
 
 /// IPv4 and IPv6 ranges that aren't public, as prefixes.
 static PRIVATE: LazyLock<[Vec<IpNet>; 2]> = LazyLock::new(|| {
@@ -4147,7 +4144,7 @@ add chain bridge portcullis arp_check_monitor
         let set = format!("inet portcullis {name}");
         assert!(
             first.contains(&format!(
-                "flush set {set}\nadd set {set} {{ type ipv4_addr; flags timeout; size 8192; elements = {{ 1.1.1.1 timeout 3600s }}; }}\n"
+                "flush set {set}\nadd set {set} {{ type ipv4_addr; flags timeout; elements = {{ 1.1.1.1 timeout 3600s }}; }}\n"
             )),
             "{first}"
         );
@@ -4155,7 +4152,7 @@ add chain bridge portcullis arp_check_monitor
         assert!(!same.contains(&set), "{same}");
         assert!(
             changed.contains(&format!(
-                "flush set {set}\nadd set {set} {{ type ipv4_addr; flags timeout; size 8192; elements = {{ 1.1.1.1 timeout 3600s, 1.0.0.1 timeout 3600s }}; }}\n"
+                "flush set {set}\nadd set {set} {{ type ipv4_addr; flags timeout; elements = {{ 1.1.1.1 timeout 3600s, 1.0.0.1 timeout 3600s }}; }}\n"
             )),
             "{changed}"
         );
@@ -4651,11 +4648,11 @@ add chain bridge portcullis arp_check_monitor
             .filter(|line| line.starts_with("add set inet portcullis pc_h4_"));
         assert_eq!(
             declarations
-                .filter(|line| line.ends_with("size 8192; }"))
+                .filter(|line| line.ends_with("flags timeout; }"))
                 .count(),
             2
         );
-        assert!(script.contains("{ type ipv4_addr; flags timeout; size 8192; }"));
+        assert!(script.contains("{ type ipv4_addr; flags timeout; }"));
         assert!(script.contains("; elements = { 1.1.1.1 timeout 3600s }; }\n"));
         assert_eq!(script.matches("ct original ip daddr @pc_h4_").count(), 2);
         // no IPv6 source references the host, so no IPv6 set is created
@@ -5083,7 +5080,7 @@ add chain bridge portcullis arp_check_monitor
              add set inet portcullis {name} {{ type ipv4_addr; elements = {{ 1.1.1.1 timeout 3600s }}; }}\n"
         );
         let added = format!(
-            "add set inet portcullis {name} {{ type ipv4_addr; flags timeout; size 8192; elements = {{ 1.1.1.1 timeout 3600s }}; }}\n"
+            "add set inet portcullis {name} {{ type ipv4_addr; flags timeout; elements = {{ 1.1.1.1 timeout 3600s }}; }}\n"
         );
         let flushed = format!("flush set inet portcullis {name}\n{added}");
 
