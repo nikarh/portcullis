@@ -27,6 +27,7 @@ SCENARIOS=(
   slow-docker
   recreate
   shared-namespace
+  reused-namespace
   default-bridge
   dns-inspection
   hostname-refresh
