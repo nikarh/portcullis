@@ -5,11 +5,16 @@
 //! address to a new one while Portcullis isn't running, the next start still sees that the
 //! address changed hands.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::thread::JoinHandle;
+
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use tracing::warn;
 
 use crate::model::{ContainerId, MacAddress, RuntimeState};
 
@@ -67,22 +72,116 @@ impl Owners {
         reassigned
     }
 
-    /// Save the owners, if they changed since they were last saved.
-    pub fn save(&mut self) -> io::Result<()> {
-        let Some(file) = &self.file else {
-            return Ok(());
-        };
-        if !self.unsaved {
-            return Ok(());
-        }
-        let temporary = file.with_extension("tmp");
-        if let Some(directory) = file.parent() {
-            fs::create_dir_all(directory)?;
-        }
-        fs::write(&temporary, render(&self.by_address))?;
-        fs::rename(&temporary, file)?;
+    /// The file and what to write to it, if the owners changed since they were last saved.
+    /// They count as saved from now on: [`Self::save_failed`] says otherwise.
+    #[must_use]
+    pub fn take_unsaved(&mut self) -> Option<(PathBuf, String)> {
+        let unsaved = self.unsaved();
         self.unsaved = false;
-        Ok(())
+        unsaved
+    }
+
+    /// Writing what `take_unsaved` gave failed: save the owners again at the next update.
+    pub const fn save_failed(&mut self) {
+        self.unsaved = true;
+    }
+
+    fn unsaved(&self) -> Option<(PathBuf, String)> {
+        let file = self.file.as_ref().filter(|_| self.unsaved)?;
+        Some((file.clone(), render(&self.by_address)))
+    }
+}
+
+/// Write `contents` to `file`: to a file next to it, then renamed over it.
+fn write(file: &Path, contents: &str) -> io::Result<()> {
+    let temporary = file.with_extension("tmp");
+    if let Some(directory) = file.parent() {
+        fs::create_dir_all(directory)?;
+    }
+    fs::write(&temporary, contents)?;
+    fs::rename(&temporary, file)
+}
+
+/// Writes the owners file on a thread of its own: an update starts writing it as soon as it
+/// knows the owners, renders its rules meanwhile, and waits for the file before the rules
+/// go to the kernel. Should Portcullis stop right after, the next start knows who the
+/// addresses belong to under those rules.
+pub struct OwnersWriter {
+    files: Option<Sender<(PathBuf, String)>>,
+    written: Receiver<io::Result<()>>,
+    thread: Option<JoinHandle<()>>,
+    /// A file is being written, and not waited for yet.
+    writing: Cell<bool>,
+    /// The last write failed.
+    failed: Cell<bool>,
+}
+
+impl OwnersWriter {
+    #[must_use]
+    pub fn spawn() -> Self {
+        let (files, received) = unbounded::<(PathBuf, String)>();
+        let (done, written) = unbounded();
+        let thread = std::thread::spawn(move || {
+            while let Ok((file, contents)) = received.recv() {
+                if done.send(write(&file, &contents)).is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            files: Some(files),
+            written,
+            thread: Some(thread),
+            writing: Cell::new(false),
+            failed: Cell::new(false),
+        }
+    }
+
+    /// Start writing the owners, if they changed since they were last saved.
+    pub fn start(&self, owners: &mut Owners) {
+        self.wait();
+        let Some(unsaved) = owners.take_unsaved() else {
+            return;
+        };
+        if self
+            .files
+            .as_ref()
+            .is_some_and(|files| files.send(unsaved).is_ok())
+        {
+            self.writing.set(true);
+        } else {
+            self.failed.set(true);
+        }
+    }
+
+    /// Wait until the file being written is.
+    pub fn wait(&self) {
+        if self.writing.replace(false) {
+            match self.written.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    warn!(%error, "can't save who container addresses belong to; a container that gets a removed container's address while Portcullis isn't running may keep using its connections");
+                    self.failed.set(true);
+                }
+                Err(_) => self.failed.set(true),
+            }
+        }
+    }
+
+    /// Whether a write failed since the last time this said so.
+    pub fn take_failed(&self) -> bool {
+        self.wait();
+        self.failed.replace(false)
+    }
+}
+
+impl Drop for OwnersWriter {
+    fn drop(&mut self) {
+        self.wait();
+        self.files = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -306,7 +405,14 @@ mod tests {
         state.apply_action(container("b", "172.18.0.3", "02:42:ac:12:00:03"));
         let mut owners = Owners::load(file.clone()).expect("load");
         assert_eq!(owners.update(&state), addresses(&[]));
-        owners.save().expect("save");
+        let writer = OwnersWriter::spawn();
+        writer.start(&mut owners);
+        // Written once waited for.
+        writer.wait();
+        assert!(file.exists());
+        assert!(!writer.take_failed());
+        // Saved: nothing to write until they change.
+        assert!(owners.take_unsaved().is_none());
 
         // While Portcullis isn't running, a is removed and c gets its address.
         state.apply_action(remove("a"));
@@ -314,6 +420,26 @@ mod tests {
         let mut restarted = Owners::load(file.clone()).expect("load");
         assert_eq!(restarted.update(&state), addresses(&["172.18.0.2"]));
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn saves_owners_again_after_a_write_failed() {
+        let blocker =
+            std::env::temp_dir().join(format!("portcullis-owners-blocker-{}", std::process::id()));
+        let _ = fs::remove_file(&blocker);
+        let mut owners = Owners::load(blocker.join("owners")).expect("load");
+        // Its directory is a file now: writing fails.
+        fs::write(&blocker, "").expect("file");
+        let mut state = RuntimeState::default();
+        state.apply_action(container("a", "172.18.0.2", "02:42:ac:12:00:02"));
+        owners.update(&state);
+        let writer = OwnersWriter::spawn();
+        writer.start(&mut owners);
+        assert!(writer.take_failed());
+        assert!(!writer.take_failed());
+        owners.save_failed();
+        assert!(owners.take_unsaved().is_some());
+        let _ = fs::remove_file(&blocker);
     }
 
     #[test]

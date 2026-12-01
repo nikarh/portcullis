@@ -63,7 +63,7 @@ use crate::logging::LoggingError;
 use crate::model::{ContainerId, RuntimeState, RuntimeStateAction};
 use crate::monitor::{DockerMonitor, Fetched, MonitorError};
 use crate::nfnetlink::{Overruns, QueueOverflow, is_overrun};
-use crate::owners::Owners;
+use crate::owners::{Owners, OwnersWriter};
 use crate::source_hold::SourceHold;
 
 /// Cargo.toml's version, with `PORTCULLIS_VERSION_SUFFIX` at build time (see build.rs).
@@ -465,6 +465,7 @@ struct Applier {
     managed: HashMap<IpAddr, Managed>,
     /// The container (and its MAC) each container address belonged to at the last update.
     owners: Owners,
+    owners_writer: OwnersWriter,
     /// Forgets the tracked connections of addresses that change hands.
     connections: conntrack::Forgetter,
     host_dns: host_dns::HostDns,
@@ -583,12 +584,18 @@ impl Applier {
             let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
             let directory = &self.directory;
             let source_hold = &self.source_hold;
+            let owners_writer = &self.owners_writer;
             self.firewall.apply_with(
                 state,
                 &mut *hosts,
                 self.host_dns.resolvers(),
                 self.monitor_all,
-                |plan| directory.expect(plan),
+                |plan| {
+                    // Who the addresses belong to under these rules is saved before they
+                    // are in place.
+                    owners_writer.wait();
+                    directory.expect(plan);
+                },
                 // Before anything else: packets held for the rules go through them.
                 |plan| {
                     directory.update(plan);
@@ -596,7 +603,9 @@ impl Applier {
                 },
             )
         };
-        self.save_owners();
+        if self.owners_writer.take_failed() {
+            self.owners.save_failed();
+        }
         match result {
             Ok(Update {
                 plan,
@@ -663,16 +672,10 @@ impl Applier {
     /// for a new owner are applied (see `conntrack` and `owners`).
     fn forget_reassigned_connections(&mut self, state: &RuntimeState) {
         let reassigned = self.owners.update(state);
+        // Written while the rules are rendered; the rules wait for it.
+        self.owners_writer.start(&mut self.owners);
         if let Err(error) = self.connections.forget(&reassigned) {
             warn!(%error, "can't forget the tracked connections of reassigned addresses; a container that got a removed container's address may keep using its connections");
-        }
-    }
-
-    /// Save who container addresses belong to, once the rules are in place: nothing of an
-    /// update waits for the file.
-    fn save_owners(&mut self) {
-        if let Err(error) = self.owners.save() {
-            warn!(%error, "can't save who container addresses belong to; a container that gets a removed container's address while Portcullis isn't running may keep using its connections");
         }
     }
 
@@ -1065,6 +1068,7 @@ fn run(config: &Config) -> Result<(), MainError> {
             warn!(%error, "can't read who container addresses belonged to at the last run");
             Owners::default()
         }),
+        owners_writer: OwnersWriter::spawn(),
         connections: conntrack::Forgetter::default(),
         host_dns: host_dns::HostDns::default(),
         unobservable_reported: HashSet::new(),
