@@ -676,20 +676,11 @@ impl Applier {
     /// Container addresses that became managed or released, and containers whose DNS
     /// lookups Portcullis can't see.
     fn report_changes(&mut self, state: &RuntimeState, plan: &Plan) {
-        let current: HashMap<IpAddr, Managed> = plan
-            .sources
-            .iter()
-            .map(|source| {
-                (
-                    source.address,
-                    Managed {
-                        container: source.container.to_string(),
-                        network: source.network.clone(),
-                        monitor: source.monitor,
-                    },
-                )
-            })
-            .collect();
+        let is = |managed: &Managed, source: &firewall::Source| {
+            managed.container == source.container.as_str()
+                && managed.network == source.network
+                && managed.monitor == source.monitor
+        };
         let change = |action, address: IpAddr, managed: &Managed| {
             Event::Container(ContainerChange {
                 action,
@@ -703,19 +694,36 @@ impl Applier {
                 },
             })
         };
-        for (address, managed) in &self.managed {
-            if current.get(address) != Some(managed) {
-                self.bus
-                    .publish(&change(ContainerAction::Released, *address, managed));
+        // Only what changed is compared and kept anew: an update usually changes one
+        // container of many.
+        let current: HashMap<IpAddr, &firewall::Source> = plan
+            .sources
+            .iter()
+            .map(|source| (source.address, source))
+            .collect();
+        let bus = &self.bus;
+        self.managed.retain(|address, managed| {
+            let kept = current
+                .get(address)
+                .is_some_and(|source| is(managed, source));
+            if !kept {
+                bus.publish(&change(ContainerAction::Released, *address, managed));
             }
-        }
-        for (address, managed) in &current {
-            if self.managed.get(address) != Some(managed) {
-                self.bus
-                    .publish(&change(ContainerAction::Managed, *address, managed));
+            kept
+        });
+        for (address, source) in current {
+            if self.managed.contains_key(&address) {
+                continue;
             }
+            let managed = Managed {
+                container: source.container.to_string(),
+                network: source.network.clone(),
+                monitor: source.monitor,
+            };
+            self.bus
+                .publish(&change(ContainerAction::Managed, address, &managed));
+            self.managed.insert(address, managed);
         }
-        self.managed = current;
 
         for container in state.containers().values() {
             if container.attachments.is_empty()
@@ -737,13 +745,13 @@ impl Applier {
                 message: "Docker resolves this container's names from the host, where Portcullis can't see them: no domains on its events, and host: rules only allow what Portcullis resolves itself. Set dns in /etc/docker/daemon.json or on the container.".to_string(),
             }));
         }
-        let names: HashSet<String> = state
+        let names: HashSet<&str> = state
             .containers()
             .values()
-            .map(|container| container.name.to_string())
+            .map(|container| container.name.as_str())
             .collect();
         self.unobservable_reported
-            .retain(|name| names.contains(name));
+            .retain(|name| names.contains(name.as_str()));
     }
 }
 
