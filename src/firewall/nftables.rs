@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ipnet::IpNet;
@@ -269,13 +269,13 @@ struct Installed {
     /// Hostname sets whose addresses to renew once the update is in place.
     renewals: Vec<Renewal>,
     /// The plan of the last update, once it is in place.
-    applied: Option<Plan>,
+    applied: Option<Arc<Plan>>,
 }
 
 /// What [`NftablesFirewall::apply_with`] did.
 #[derive(Debug)]
 pub struct Update {
-    pub plan: Plan,
+    pub plan: Arc<Plan>,
     /// Whether anything was put in place: not when the rules were those of the plan already.
     pub changed: bool,
 }
@@ -469,7 +469,7 @@ where
         Hosts: HostResolver,
     {
         self.apply_with(state, hosts, host_resolvers, monitor_all, |_| {}, |_| {})
-            .map(|update| update.plan)
+            .map(|update| Arc::unwrap_or_clone(update.plan))
     }
 
     /// `apply`, calling `before` with the plan just before its rules are put in place, and
@@ -486,13 +486,13 @@ where
         host_resolvers: &[IpAddr],
         monitor_all: bool,
         before: impl FnOnce(&Plan),
-        in_place: impl FnOnce(&Plan),
+        in_place: impl FnOnce(&Arc<Plan>),
     ) -> Result<Update, FirewallError>
     where
         Hosts: HostResolver,
     {
         let started = Instant::now();
-        let plan = Plan::build(state, hosts, host_resolvers, monitor_all);
+        let plan = Arc::new(Plan::build(state, hosts, host_resolvers, monitor_all));
         let planned = started.elapsed();
         let mut installed = self
             .installed
@@ -505,7 +505,7 @@ where
                 .take()
                 .is_some_and(|applied| applied.same_rules(&plan))
             {
-                current.applied = Some(plan.clone());
+                current.applied = Some(Arc::clone(&plan));
                 debug!(
                     container_count = state.containers().len(),
                     "the rules in place are the same; nothing to change"
@@ -555,7 +555,7 @@ where
                 warn!(%error, set = renewal.set, "can't renew the addresses of a hostname set");
             }
         }
-        now_installed.applied = Some(plan.clone());
+        now_installed.applied = Some(Arc::clone(&plan));
         *installed = Some(now_installed);
         drop(installed);
         debug!(

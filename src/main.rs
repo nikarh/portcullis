@@ -487,7 +487,7 @@ struct Applier {
 /// update to apply already. Of updates that come faster than that, the latest is saved.
 /// Dropping it waits for the last one to be saved.
 struct Saver {
-    plans: Option<Sender<Plan>>,
+    plans: Option<Sender<Arc<Plan>>>,
     thread: Option<thread::JoinHandle<()>>,
     /// The last save failed: the rules in place aren't saved yet.
     failed: Arc<AtomicBool>,
@@ -495,7 +495,7 @@ struct Saver {
 
 impl Saver {
     fn spawn(firewall: Arc<NftablesFirewall>) -> Self {
-        let (plans, received) = unbounded::<Plan>();
+        let (plans, received) = unbounded::<Arc<Plan>>();
         let failed = Arc::new(AtomicBool::new(false));
         let failing = Arc::clone(&failed);
         let thread = thread::spawn(move || {
@@ -520,7 +520,7 @@ impl Saver {
         self.failed.load(Ordering::Relaxed)
     }
 
-    fn save(&self, plan: Plan) {
+    fn save(&self, plan: Arc<Plan>) {
         if let Some(plans) = &self.plans {
             let _ = plans.send(plan);
         }
