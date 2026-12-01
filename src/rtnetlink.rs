@@ -49,6 +49,8 @@ const IFLA_ADDRESS: u16 = 1;
 const IFLA_IFNAME: u16 = 3;
 const IFLA_LINK: u16 = 5;
 const IFLA_MASTER: u16 = 10;
+const IFLA_LINKINFO: u16 = 18;
+const IFLA_INFO_KIND: u16 = 1;
 const IFLA_EXT_MASK: u16 = 29;
 const IFLA_LINK_NETNSID: u16 = 37;
 const IFLA_NEW_NETNSID: u16 = 45;
@@ -78,6 +80,8 @@ pub struct Link {
     /// For a veth, the interface index of its peer, in the peer's namespace.
     pub peer_index: Option<u32>,
     pub mac: Option<MacAddress>,
+    /// A veth (`IFLA_INFO_KIND`).
+    pub veth: bool,
 }
 
 /// A netlink socket for requests and dumps: `NETLINK_ROUTE` here, `NETLINK_NETFILTER` for
@@ -382,7 +386,10 @@ impl<R: Reports> LinkTable<R> {
     ) -> io::Result<()> {
         if self.synced {
             match self.read_changes(true) {
-                Ok(()) => return Ok(()),
+                Ok(()) if self.synced => return Ok(()),
+                Ok(()) => {
+                    debug!("a report tells too little about an interface it changed; listing them");
+                }
                 Err(error) if is_overrun(&error) => {
                     debug!(
                         "interfaces changed faster than their reports were read; listing them again"
@@ -419,7 +426,9 @@ impl<R: Reports> LinkTable<R> {
                 Ok(()) => {
                     if apply {
                         for message in messages(&self.buffer) {
-                            apply_change(&mut self.links, message.message_type, message.body);
+                            if apply_change(&mut self.links, message.message_type, message.body) {
+                                self.synced = false;
+                            }
                         }
                     }
                 }
@@ -442,67 +451,81 @@ impl<R: Reports> LinkTable<R> {
     }
 }
 
-/// Take a report of an interface change into `links`.
-fn apply_change(links: &mut BTreeMap<u32, Link>, message_type: u16, body: &[u8]) {
+/// Take a report of an interface change into `links`. Returns whether the report tells too
+/// little about another interface it changed, and the interfaces must be listed again.
+fn apply_change(links: &mut BTreeMap<u32, Link>, message_type: u16, body: &[u8]) -> bool {
     // Only reports of the interfaces themselves: bridge ports are also reported in the
     // bridge family, which tells nothing about their peer, and reports a port "deleted"
     // when it only leaves its bridge.
     if body.first() != Some(&AF_UNSPEC) {
-        return;
+        return false;
     }
     let Some(index) = body.get(4..8).and_then(ne_u32) else {
-        return;
+        return false;
     };
     match message_type {
         RTM_NEWLINK => {
             let link = links.entry(index).or_default();
             if !parse_link_into(body, link) {
                 links.remove(&index);
-                return;
+                return false;
             }
             // Its peer is here, as an interface comes back to this namespace (as Docker takes
             // a stopping container's interface back): the veth that was its peer has its peer
-            // here again, which the kernel reports nothing about either.
-            if let (None, Some(peer)) = (link.peer_namespace, link.peer_index)
+            // here again, which the kernel reports nothing about either. Only a veth's report
+            // tells that: another interface on top of a port (a VLAN) names the port too.
+            let (veth, peer_namespace, peer) = (link.veth, link.peer_namespace, link.peer_index);
+            if let (None, Some(peer)) = (peer_namespace, peer)
                 && peer != index
-                && let Some(veth) = links.get_mut(&peer)
-                && veth.peer_namespace.is_some()
+                && let Some(other) = links.get_mut(&peer)
+                && other.peer_namespace.is_some()
             {
-                veth.peer_namespace = None;
-                veth.peer_index = Some(index);
+                if !veth {
+                    return true;
+                }
+                other.peer_namespace = None;
+                other.peer_index = Some(index);
             }
+            false
         }
         RTM_DELLINK => {
             // It moved to another namespace. A veth whose peer it was (as Docker moves a
             // container's end into the container's namespace) now has its peer there, but
             // the kernel reports nothing about that veth until it changes otherwise.
-            let moved = body
-                .get(IFINFOMSG_LEN..)
-                .map_or((None, None), |attributes_| {
-                    let mut moved = (None, None);
-                    for (kind, value) in attributes(attributes_) {
-                        match kind {
-                            IFLA_NEW_NETNSID => moved.0 = ne_u32(value).map(u32::cast_signed),
-                            IFLA_NEW_IFINDEX => moved.1 = ne_u32(value),
-                            _ => {}
-                        }
+            let mut moved = (None, None);
+            let mut veth = false;
+            for (kind, value) in attributes(body.get(IFINFOMSG_LEN..).unwrap_or_default()) {
+                match kind {
+                    IFLA_NEW_NETNSID => moved.0 = ne_u32(value).map(u32::cast_signed),
+                    IFLA_NEW_IFINDEX => moved.1 = ne_u32(value),
+                    IFLA_LINKINFO => {
+                        veth = attributes(value).any(|(kind, value)| {
+                            kind == IFLA_INFO_KIND && value.starts_with(b"veth\0")
+                        });
                     }
-                    moved
-                });
+                    _ => {}
+                }
+            }
+            let mut unknown = false;
             if let (Some(namespace), new_index) = moved {
                 for link in links.values_mut() {
                     if link.index != index
                         && link.peer_namespace.is_none()
                         && link.peer_index == Some(index)
                     {
-                        link.peer_namespace = Some(namespace);
-                        link.peer_index = Some(new_index.unwrap_or(index));
+                        if veth {
+                            link.peer_namespace = Some(namespace);
+                            link.peer_index = Some(new_index.unwrap_or(index));
+                        } else {
+                            unknown = true;
+                        }
                     }
                 }
             }
             links.remove(&index);
+            unknown
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -767,6 +790,7 @@ fn parse_link_into(body: &[u8], link: &mut Link) -> bool {
     link.peer_namespace = None;
     link.peer_index = None;
     link.mac = None;
+    link.veth = false;
     for (kind, value) in attributes(attributes_) {
         match kind {
             IFLA_IFNAME => {
@@ -778,6 +802,10 @@ fn parse_link_into(body: &[u8], link: &mut Link) -> bool {
             IFLA_LINK => link.peer_index = ne_u32(value),
             IFLA_ADDRESS => {
                 link.mac = <[u8; 6]>::try_from(value).ok().map(MacAddress::from);
+            }
+            IFLA_LINKINFO => {
+                link.veth = attributes(value)
+                    .any(|(kind, value)| kind == IFLA_INFO_KIND && value.starts_with(b"veth\0"));
             }
             _ => {}
         }
@@ -844,6 +872,7 @@ mod tests {
                 peer_namespace: peer,
                 peer_index: None,
                 mac: None,
+                veth: true,
             }
         }
 
@@ -1074,6 +1103,10 @@ mod tests {
         body.extend(attribute(IFLA_LINK_NETNSID, &2_i32.to_ne_bytes()));
         body.extend(attribute(IFLA_LINK, &12_u32.to_ne_bytes()));
         body.extend(attribute(IFLA_ADDRESS, &[2, 0x42, 0xac, 0x12, 0, 2]));
+        body.extend(attribute(
+            IFLA_LINKINFO,
+            &attribute(IFLA_INFO_KIND, b"veth\0"),
+        ));
         assert_eq!(
             parse_link(&body),
             Some(Link {
@@ -1083,6 +1116,7 @@ mod tests {
                 peer_namespace: Some(2),
                 peer_index: Some(12),
                 mac: Some(MacAddress::new([2, 0x42, 0xac, 0x12, 0, 2])),
+                veth: true,
             })
         );
     }
@@ -1177,7 +1211,8 @@ mod tests {
         );
         // ...and moves the other end into the container's namespace (ID 2, index 4 there):
         // only that end is reported, as gone from here.
-        apply_change(
+        let veth_kind = attribute(IFLA_INFO_KIND, b"veth\0");
+        assert!(!apply_change(
             &mut links,
             RTM_DELLINK,
             &report(
@@ -1185,11 +1220,12 @@ mod tests {
                 11,
                 &[
                     (IFLA_IFNAME, b"eth0\0"),
+                    (IFLA_LINKINFO, &veth_kind),
                     (IFLA_NEW_NETNSID, &2_i32.to_ne_bytes()),
                     (IFLA_NEW_IFINDEX, &4_u32.to_ne_bytes()),
                 ],
             ),
-        );
+        ));
         assert_eq!(links.keys().copied().collect::<Vec<_>>(), [10]);
         let veth = links.get(&10).expect("veth");
         assert_eq!(
@@ -1204,15 +1240,19 @@ mod tests {
         );
         // The peer comes back (as Docker takes a stopping container's interface back), as
         // index 12 here: only it is reported, naming the veth as its peer.
-        apply_change(
+        assert!(!apply_change(
             &mut links,
             RTM_NEWLINK,
             &report(
                 AF_UNSPEC,
                 12,
-                &[(IFLA_IFNAME, b"eth0\0"), (IFLA_LINK, &10_u32.to_ne_bytes())],
+                &[
+                    (IFLA_IFNAME, b"eth0\0"),
+                    (IFLA_LINKINFO, &veth_kind),
+                    (IFLA_LINK, &10_u32.to_ne_bytes()),
+                ],
             ),
-        );
+        ));
         let veth = links.get(&10).expect("veth");
         assert_eq!((veth.peer_namespace, veth.peer_index), (None, Some(12)));
         apply_change(&mut links, RTM_DELLINK, &report(AF_UNSPEC, 12, &[]));
@@ -1223,6 +1263,41 @@ mod tests {
         // Gone.
         apply_change(&mut links, RTM_DELLINK, &port(Some(3), Some((2, 4))));
         assert!(links.is_empty());
+    }
+
+    #[test]
+    fn takes_nothing_about_a_ports_peer_from_a_vlan_on_it() {
+        let mut links = BTreeMap::from([(
+            10,
+            Link {
+                index: 10,
+                master: Some(3),
+                peer_namespace: Some(2),
+                peer_index: Some(4),
+                veth: true,
+                ..Link::default()
+            },
+        )]);
+        // A VLAN on the port names it as its link, as the port's peer would coming back, but
+        // tells nothing about the peer: the port is left as it is, and the interfaces are to
+        // be listed again.
+        let mut body = vec![0_u8; IFINFOMSG_LEN];
+        body.splice(4..8, 20_u32.to_ne_bytes());
+        body.extend(attribute(IFLA_LINK, &10_u32.to_ne_bytes()));
+        body.extend(attribute(
+            IFLA_LINKINFO,
+            &attribute(IFLA_INFO_KIND, b"vlan\0"),
+        ));
+        assert!(apply_change(&mut links, RTM_NEWLINK, &body));
+        assert_eq!(
+            links
+                .get(&10)
+                .map(|link| (link.peer_namespace, link.peer_index)),
+            Some((Some(2), Some(4)))
+        );
+        let mut gone = vec![0_u8; IFINFOMSG_LEN];
+        gone.splice(4..8, 20_u32.to_ne_bytes());
+        assert!(!apply_change(&mut links, RTM_DELLINK, &gone));
     }
 
     /// Reports a test hands out one by one; nothing (`WouldBlock`) once they're out. Shared,
@@ -1335,6 +1410,53 @@ mod tests {
             .expect("refresh");
         assert_eq!((indexes(&table), listed.get()), (vec![1, 3], 3));
         assert!(table.synced);
+    }
+
+    #[test]
+    fn lists_again_at_once_when_a_report_tells_too_little_about_a_port() {
+        let reports = Scripted::default();
+        let mut table = LinkTable::new(reports.clone());
+        let listed = std::cell::Cell::new(0);
+        let port = |links: &mut BTreeMap<u32, Link>| {
+            listed.set(listed.get() + 1);
+            links.clear();
+            links.insert(
+                10,
+                Link {
+                    index: 10,
+                    master: Some(3),
+                    peer_namespace: Some(2),
+                    peer_index: Some(4),
+                    veth: true,
+                    ..Link::default()
+                },
+            );
+            Ok(())
+        };
+        table.refresh(port).expect("refresh");
+        assert_eq!(listed.get(), 1);
+        // A VLAN made on the port: listed again in the same refresh.
+        let mut body = vec![0_u8; IFINFOMSG_LEN];
+        body.splice(4..8, 20_u32.to_ne_bytes());
+        body.extend(attribute(IFLA_LINK, &10_u32.to_ne_bytes()));
+        body.extend(attribute(
+            IFLA_LINKINFO,
+            &attribute(IFLA_INFO_KIND, b"vlan\0"),
+        ));
+        let mut message = Vec::new();
+        let length = u32::try_from(NLMSG_HDRLEN + body.len()).expect("length");
+        message.extend(length.to_ne_bytes());
+        message.extend(RTM_NEWLINK.to_ne_bytes());
+        message.extend([0; 10]);
+        message.extend(body);
+        reports.push(message);
+        table.refresh(port).expect("refresh");
+        assert_eq!(listed.get(), 2);
+        assert!(table.synced);
+        assert_eq!(
+            table.links().get(&10).map(|link| link.peer_namespace),
+            Some(Some(2))
+        );
     }
 
     #[test]
