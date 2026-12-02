@@ -8,6 +8,10 @@ TESTER_IMAGE=portcullis-e2e-tester
 
 FAILURES=0
 CHECKS=0
+# Portcullis's log as it was at each failed check, which a later start would empty; e2e/run.sh
+# copies them out of the VM.
+FAILURE_LOGS=/tmp/portcullis-e2e-failures
+rm -rf "${FAILURE_LOGS}"
 
 log() { printf '[e2e] %s\n' "$*" >&2; }
 
@@ -20,6 +24,10 @@ fail() {
   CHECKS=$((CHECKS + 1))
   FAILURES=$((FAILURES + 1))
   printf '  \033[31mFAIL\033[0m %s\n' "$*" >&2
+  if [[ -f "${PORTCULLIS_LOG}" ]]; then
+    mkdir -p "${FAILURE_LOGS}"
+    cp "${PORTCULLIS_LOG}" "${FAILURE_LOGS}/$(printf '%02d' "${FAILURES}")-${PROJECT:-suite}.log"
+  fi
 }
 
 # --- compose projects -------------------------------------------------------------------
