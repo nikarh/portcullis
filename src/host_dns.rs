@@ -67,13 +67,14 @@ struct News {
     blind: AtomicBool,
 }
 
-/// What is reported about a watched directory: its files created, removed, renamed or
-/// written to, and the directory itself going away or moving.
+/// What is reported about a watched directory: its files created, removed, renamed, or
+/// closed after being written, and the directory itself going away or moving. Not each
+/// write: a file rewritten in place is truncated first, and a read between the truncation
+/// and the write would find no servers.
 const WATCH_FLAGS: AddWatchFlags = AddWatchFlags::IN_CREATE
     .union(AddWatchFlags::IN_DELETE)
     .union(AddWatchFlags::IN_MOVED_FROM)
     .union(AddWatchFlags::IN_MOVED_TO)
-    .union(AddWatchFlags::IN_MODIFY)
     .union(AddWatchFlags::IN_CLOSE_WRITE)
     .union(AddWatchFlags::IN_DELETE_SELF)
     .union(AddWatchFlags::IN_MOVE_SELF)
@@ -442,6 +443,23 @@ mod tests {
         overwrite(&directory.join("run/a/stub.conf"), "nameserver 10.0.0.2\n");
         refresh_until(&mut dns, &changes, |dns| {
             dns.resolvers() == [ip("10.0.0.2")]
+        });
+
+        // Rewritten in place: nothing is read until the writer is done.
+        {
+            use std::io::Write as _;
+            let mut file = fs::File::create(directory.join("run/a/stub.conf")).expect("truncate");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            dns.refresh();
+            assert_eq!(
+                dns.resolvers(),
+                [ip("10.0.0.2")],
+                "read while being written"
+            );
+            file.write_all(b"nameserver 10.0.0.7\n").expect("write");
+        }
+        refresh_until(&mut dns, &changes, |dns| {
+            dns.resolvers() == [ip("10.0.0.7")]
         });
 
         // A file in a directory that appears.
