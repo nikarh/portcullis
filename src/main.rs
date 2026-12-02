@@ -11,6 +11,7 @@ mod dns_filter;
 mod dns_inspect;
 mod docker;
 mod events;
+mod fast_hash;
 mod firewall;
 mod host_dns;
 mod host_refresh;

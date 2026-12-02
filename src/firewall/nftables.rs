@@ -25,6 +25,7 @@ use super::ruleset::{
     Stateful, TABLE_NAME, Table, Value, Verdict,
 };
 use crate::dns::HostResolver;
+use crate::fast_hash::FastHash;
 use crate::model::{
     ConnectionLimit, ContainerName, MacAddress, PortState, Protocol, RuntimeState, Service,
 };
@@ -1552,55 +1553,6 @@ impl SourceChains {
         chains.get_mut(slot)
     }
 }
-
-/// `FxHash`, as rustc uses it: a fast hasher for the renderer's maps of container addresses,
-/// looked up for every source on every update. Docker gives out the addresses: nobody picks
-/// them to collide.
-#[derive(Debug, Default, Clone, Copy)]
-struct FxHasher(u64);
-
-impl FxHasher {
-    const fn add(&mut self, word: u64) {
-        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-}
-
-impl std::hash::Hasher for FxHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        for chunk in bytes.chunks(8) {
-            let mut word = [0; 8];
-            if let Some(start) = word.get_mut(..chunk.len()) {
-                start.copy_from_slice(chunk);
-            }
-            self.add(u64::from_le_bytes(word));
-        }
-    }
-
-    fn write_u8(&mut self, value: u8) {
-        self.add(u64::from(value));
-    }
-
-    fn write_u32(&mut self, value: u32) {
-        self.add(u64::from(value));
-    }
-
-    fn write_u64(&mut self, value: u64) {
-        self.add(value);
-    }
-
-    fn write_usize(&mut self, value: usize) {
-        self.add(value as u64);
-    }
-
-    /// Rotated, as rustc-hash 2 does: after the last multiply, the low bits depend only on the
-    /// low bits of what was hashed (an IPv4 address's first octets), and the table picks the
-    /// bucket from the low bits.
-    fn finish(&self) -> u64 {
-        self.0.rotate_left(26)
-    }
-}
-
-type FastHash = std::hash::BuildHasherDefault<FxHasher>;
 
 /// A set whose elements updates change one by one: those of [`NamedSet`], quarantined
 /// ports, and ports under a limit.

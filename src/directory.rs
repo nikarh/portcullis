@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::dns::normalize;
+use crate::fast_hash::FastHash;
 use crate::firewall::{Destination, HostSet, HostSetId, Plan, Rule, SET_PREFIX_V4, SET_PREFIX_V6};
 use crate::model::{MacAddress, PortState, Service, Strictness};
 use crate::pattern::NamePattern;
@@ -62,10 +63,10 @@ struct Sources {
     /// The plan they are of, when `expect` found them for it.
     plan: Option<Arc<Plan>>,
     /// Each source, with where it is among the sources of the plan.
-    sources: HashMap<IpAddr, (Arc<SourceInfo>, usize)>,
-    by_mac: HashMap<MacAddress, (IpAddr, Arc<SourceInfo>)>,
+    sources: HashMap<IpAddr, (Arc<SourceInfo>, usize), FastHash>,
+    by_mac: HashMap<MacAddress, (IpAddr, Arc<SourceInfo>), FastHash>,
     /// Interface index of a bridge port to the container behind it.
-    by_port: HashMap<u32, (IpAddr, Arc<SourceInfo>)>,
+    by_port: HashMap<u32, (IpAddr, Arc<SourceInfo>), FastHash>,
 }
 
 impl Sources {
@@ -82,9 +83,9 @@ impl Sources {
         let count = plan.sources.len();
         let mut sources = Self {
             plan: None,
-            sources: HashMap::with_capacity(count),
-            by_mac: HashMap::with_capacity(count),
-            by_port: HashMap::with_capacity(count),
+            sources: HashMap::with_capacity_and_hasher(count, FastHash::default()),
+            by_mac: HashMap::with_capacity_and_hasher(count, FastHash::default()),
+            by_port: HashMap::with_capacity_and_hasher(count, FastHash::default()),
         };
         for (position, source) in plan.sources.iter().enumerate() {
             let ipv6_network = ipv6_networks.contains(source.network.as_str());
