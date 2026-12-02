@@ -761,6 +761,145 @@ mod tests {
         );
     }
 
+    /// `web` on `net0`, and `worker` on a network of its own; each with a port.
+    struct Setup {
+        network: crate::model::Network,
+        web: crate::model::Container,
+        ports: HashMap<IpAddr, u32>,
+        absent: std::collections::HashSet<IpAddr>,
+    }
+
+    /// A change to [`Setup`], and what it is.
+    type Change = (&'static str, fn(&mut Setup));
+
+    impl Setup {
+        fn new() -> Self {
+            use crate::firewall::test_support::{add_network, host_egress, policy};
+            use crate::model::{Container, IccMode, NetworkAttachment, RuntimeState};
+            let mut state = RuntimeState::default();
+            add_network(&mut state, "net0", "172.18.0.0/16", "172.18.0.1");
+            Self {
+                network: state.networks().values().next().expect("net0").clone(),
+                web: Container {
+                    id: "abc".to_string().into(),
+                    name: "web".to_string().into(),
+                    attachments: vec![NetworkAttachment {
+                        network_id: "net0".into(),
+                        ip_address: ip("172.18.0.2"),
+                        mac_address: test_support::mac_of("172.18.0.2"),
+                        aliases: Vec::new(),
+                    }],
+                    runtime_dns_servers: std::collections::HashSet::new(),
+                    policy: policy(IccMode::Deny, vec![host_egress()]),
+                    sandbox: None,
+                },
+                ports: HashMap::from([(ip("172.18.0.2"), 10), (ip("172.19.0.3"), 11)]),
+                absent: std::collections::HashSet::new(),
+            }
+        }
+
+        fn plan(self) -> Arc<Plan> {
+            use crate::firewall::test_support::{add_container, add_network, host_egress, policy};
+            use crate::model::{BridgePort, IccMode, RuntimeState, RuntimeStateAction};
+            let mut state = RuntimeState::default();
+            state.apply_action(RuntimeStateAction::UpsertNetwork {
+                network: self.network,
+            });
+            add_network(&mut state, "net1", "172.19.0.0/16", "172.19.0.1");
+            state.apply_action(RuntimeStateAction::CreateContainer {
+                container: Box::new(self.web),
+            });
+            add_container(
+                &mut state,
+                "def",
+                "worker",
+                &[("net1", "172.19.0.3", &[])],
+                policy(IccMode::Deny, vec![host_egress()]),
+            );
+            let ports = self
+                .ports
+                .into_iter()
+                .map(|(address, index)| {
+                    let name = format!("veth{index}");
+                    (address, BridgePort { name, index })
+                })
+                .collect();
+            state.set_ports(ports, self.absent);
+            Arc::new(Plan::build(
+                &state,
+                &mut MockResolver::default(),
+                &[],
+                false,
+            ))
+        }
+    }
+
+    /// A source is made anew when anything it is known by changes, each on its own: the port
+    /// and MAC packets are matched by, and all else that is known of it. A source that didn't
+    /// change is taken over all the while.
+    #[test]
+    fn makes_a_source_anew_when_anything_known_of_it_changes() {
+        use crate::firewall::test_support::tcp;
+        use crate::model::{EgressRule, EgressTarget};
+        let changes: [Change; 10] = [
+            ("another port", |setup| {
+                setup.ports.insert(ip("172.18.0.2"), 12);
+            }),
+            ("port gone", |setup| {
+                setup.ports.remove(&ip("172.18.0.2"));
+                setup.absent.insert(ip("172.18.0.2"));
+            }),
+            ("MAC", |setup| {
+                setup.web.attachments[0].mac_address = Some(MacAddress::new([2, 0, 0, 0, 0, 9]));
+            }),
+            ("monitor", |setup| setup.network.monitor = true),
+            ("quarantine", |setup| setup.web.policy.quarantine = false),
+            ("domains", |setup| {
+                setup.web.policy.domains = Some(vec![NamePattern::host("example.org")]);
+            }),
+            ("name checks", |setup| {
+                setup.web.policy.name_checks = Some(Strictness::Strict);
+            }),
+            ("IPv6", |setup| setup.network.ipv6 = true),
+            ("strict", |setup| {
+                setup.web.policy.egress = vec![EgressRule {
+                    target: EgressTarget::StrictHostname(NamePattern::host(test_support::HOST)),
+                    services: vec![tcp(443)],
+                }];
+            }),
+            ("service", |setup| {
+                setup.web.policy.egress[0].services = vec![tcp(8443)];
+            }),
+        ];
+        for (change, apply) in changes {
+            let directory = Directory::default();
+            directory.update(&Setup::new().plan());
+            let web = directory.source(ip("172.18.0.2")).expect("web");
+            let worker = directory.source(ip("172.19.0.3")).expect("worker");
+            let mut setup = Setup::new();
+            apply(&mut setup);
+            let after = setup.plan();
+            directory.expect(&after);
+            directory.update(&after);
+            let web_now = directory.source(ip("172.18.0.2")).expect("web");
+            assert!(!Arc::ptr_eq(&web_now, &web), "{change}: web is made anew");
+            assert_ne!(web_now, web, "{change}: the change is known");
+            let worker_now = directory.source(ip("172.19.0.3")).expect("worker");
+            assert!(
+                Arc::ptr_eq(&worker_now, &worker),
+                "{change}: worker is taken over"
+            );
+            let scratch = Sources::of(&after, None);
+            for (address, (info, _)) in &scratch.sources {
+                assert_eq!(
+                    directory.source(*address).as_deref(),
+                    Some(&**info),
+                    "{change}: {address} as from scratch"
+                );
+            }
+        }
+    }
+
     #[test]
     fn attributes_addresses_and_macs_to_containers() {
         let directory = directory();
