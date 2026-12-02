@@ -642,7 +642,7 @@ pub struct PortFinder {
 /// A container's namespace, as found by an update, to tell at the next that it is still the
 /// same one (see [`PortFinder`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct KnownNamespace {
+pub(crate) struct KnownNamespace {
     /// The namespace file.
     sandbox: String,
     /// The ID the namespace has here.
@@ -702,7 +702,7 @@ impl PortFinder {
 /// names the peer's namespace of every veth whose peer is in another one (giving the
 /// namespace an ID if it has none), so a container that has a port is always found by it.
 /// Only a container whose namespace can't be identified is a problem.
-fn match_ports<'a>(
+pub(crate) fn match_ports<'a>(
     state: &RuntimeState,
     links: impl IntoIterator<Item = &'a Link>,
     known: &mut HashMap<ContainerId, KnownNamespace>,

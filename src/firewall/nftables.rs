@@ -3883,9 +3883,12 @@ mod tests {
         assert!(shared, "no element was put in by two sources");
     }
 
-    /// How long an update that adds a container to `count` takes, without the kernel:
-    /// planning; planning and rendering; up to the batch, with the directory told what to
-    /// expect; and up to letting held packets through, with the directory updated.
+    /// How long an update that adds a container to `count` takes, without the kernel, as
+    /// `Applier::apply` makes it: finding the ports among the host's interfaces (the new
+    /// container's namespace ID asked for, the others known); and the owners of addresses
+    /// updated, their file started; planning and rendering; up to the batch, with the
+    /// directory told what to expect and the owners file written; and up to letting held
+    /// packets through, with the directory updated. Planning alone is timed apart.
     /// `cargo test --release measure_ -- --ignored --nocapture`.
     #[test]
     #[ignore = "a measurement, not a test"]
@@ -3895,18 +3898,38 @@ mod tests {
             times.sort_unstable();
             times[times.len() / 2]
         };
+        let directory =
+            std::env::temp_dir().join(format!("portcullis-measure-{}", std::process::id()));
         for count in [50, 300] {
-            let state = latency_state(count + 1);
+            let (mut state, links) = latency_state_with_links(count + 1);
             let mut without = state.clone();
             let last = format!("{count:064x}");
             without.apply_action(crate::model::RuntimeStateAction::RemoveContainer {
                 container_id: last.into(),
             });
             let firewall = NftablesFirewall::new(NullRunner, OPTIONS);
-            let directory = crate::directory::Directory::default();
+            let sources = crate::directory::Directory::default();
+            let mut owners = crate::owners::Owners::load(directory.join("owners")).expect("owners");
+            let writer = crate::owners::OwnersWriter::spawn();
+            let mut known = HashMap::new();
             let mut resolver = MockResolver::default();
             let (rendered, sent, released) = (Cell::new(None), Cell::new(None), Cell::new(None));
-            let mut apply = |state: &RuntimeState, started: Instant| {
+            let mut apply = |state: &mut RuntimeState, started: Instant| {
+                let found = crate::rtnetlink::match_ports(
+                    state,
+                    &links,
+                    &mut known,
+                    |path: &std::path::Path| {
+                        Ok(path
+                            .file_name()
+                            .and_then(|name| name.to_str()?.parse().ok()))
+                    },
+                );
+                state.set_ports(found.ports, found.absent);
+                let matched = started.elapsed();
+                let _ = owners.update(state);
+                writer.start(&mut owners);
+                let owned = started.elapsed();
                 firewall
                     .apply_with(
                         state,
@@ -3915,43 +3938,98 @@ mod tests {
                         false,
                         |plan| {
                             rendered.set(Some(started.elapsed()));
-                            directory.expect(plan);
+                            writer.wait();
+                            sources.expect(plan);
                             sent.set(Some(started.elapsed()));
                         },
                         |plan| {
-                            directory.update_then(plan, || {
+                            sources.update_then(plan, || {
                                 released.set(Some(started.elapsed()));
                             });
                         },
                     )
                     .expect("apply");
+                [matched, owned]
             };
-            apply(&without, Instant::now());
-            let mut times: [Vec<Duration>; 4] = Default::default();
+            apply(&mut without, Instant::now());
+            let mut times: [Vec<Duration>; 6] = Default::default();
             for _ in 0..200 {
                 let started = Instant::now();
                 let plan = Plan::build(&state, &mut MockResolver::default(), &[], false);
                 times[0].push(started.elapsed());
                 drop(plan);
-                apply(&state, Instant::now());
-                for (times, at) in times[1..].iter_mut().zip([&rendered, &sent, &released]) {
+                let [matched, owned] = apply(&mut state, Instant::now());
+                times[1].push(matched);
+                times[2].push(owned);
+                for (times, at) in times[3..].iter_mut().zip([&rendered, &sent, &released]) {
                     times.push(at.take().expect("called"));
                 }
-                apply(&without, Instant::now());
+                apply(&mut without, Instant::now());
             }
-            let [plans, renders, batches, releases] = &mut times;
+            let [plans, ports, owned, renders, batches, releases] = &mut times;
             let _ = std::io::Write::write_fmt(
                 &mut std::io::stderr(),
                 format_args!(
-                    "{count} containers, adding one (medians): plan {:?}, plan and render {:?}, \
-                     to the batch {:?}, to the release {:?}\n",
+                    "{count} containers, adding one (medians): plan {:?}; from the start: \
+                     ports {:?}, owners {:?}, rendered {:?}, to the batch {:?}, \
+                     to the release {:?}\n",
                     median(plans),
+                    median(ports),
+                    median(owned),
                     median(renders),
                     median(batches),
                     median(releases),
                 ),
             );
         }
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// [`latency_state`] with each container in a namespace of its own, and the host's
+    /// interfaces: a bridge per network, and each container's port on it.
+    fn latency_state_with_links(count: usize) -> (RuntimeState, Vec<crate::rtnetlink::Link>) {
+        use crate::rtnetlink::Link;
+        let mut state = latency_state(count);
+        let mut links: Vec<Link> = state
+            .networks()
+            .values()
+            .enumerate()
+            .map(|(index, network)| Link {
+                index: u32::try_from(10 + index).expect("index"),
+                name: network.bridge.clone(),
+                ..Link::default()
+            })
+            .collect();
+        let bridges: HashMap<crate::model::NetworkId, u32> = state
+            .networks()
+            .values()
+            .zip(&links)
+            .map(|(network, link)| (network.id.clone(), link.index))
+            .collect();
+        let containers: Vec<_> = state.containers().values().cloned().collect();
+        for mut container in containers {
+            let index = usize::from_str_radix(&container.id, 16).expect("index");
+            let namespace = i32::try_from(index).expect("namespace");
+            container.sandbox = Some(format!("/run/docker/netns/{namespace}"));
+            let port = match state.port(container.attachments[0].ip_address) {
+                crate::model::PortState::Known(port) => port.clone(),
+                _ => unreachable!("every container has a port"),
+            };
+            links.push(Link {
+                index: port.index,
+                name: port.name,
+                master: Some(bridges[&container.attachments[0].network_id]),
+                peer_namespace: Some(namespace),
+                peer_index: Some(2),
+                veth: true,
+                ..Link::default()
+            });
+            state.apply_action(crate::model::RuntimeStateAction::CreateContainer {
+                container: Box::new(container),
+            });
+        }
+        links.sort_unstable_by_key(|link| link.index);
+        (state, links)
     }
 
     const OPTIONS: Options = Options {
