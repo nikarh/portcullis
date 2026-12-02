@@ -37,6 +37,8 @@ Portcullis doesn't wait for Docker to report the container. It finds it from its
 
 Packets whose source is still unknown after 2 seconds are denied as spoofed: normally they belong to no container. On networks in monitor mode such packets are held the same way, so that they are reported with their container, and let through once the hold expires.
 
+Packets from a managed container's port with an address or MAC its rules don't take for its own are held too, but only until Portcullis has looked at them, well under a millisecond. Portcullis runs them through the rules again at once, marked so that the rules deny them as spoofed if they still don't match. A container's own packet that the rules judged while an update with its rules was being put in place passes then; anything else is denied as before. Beyond 100 such packets per second, from all ports together, the rest are denied at once without being held.
+
 ## Reports
 
 The rules log what they allow and deny to an NFLOG group, which Portcullis reads. The kernel filters out repeats before they reach it: a flow is logged at most once a minute. Portcullis adds the container's name, the destination container for traffic between containers, and the domain, and writes the event.

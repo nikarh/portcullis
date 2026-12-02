@@ -196,6 +196,16 @@ pub const DNS_DENIED_MARK: u32 = 0x7063_0002;
 /// Packet mark of held packets whose source stayed unknown: they are denied when they come
 /// back.
 pub const HOLD_EXPIRED_MARK: u32 = 0x7063_0001;
+/// Frames per second from managed containers' ports, with addresses or MACs their rules
+/// don't take for theirs, that are held for Portcullis to look at (see
+/// `render_unknown_sources`); those beyond it are denied at once. A container's own frames
+/// judged while an update is being committed are a few at a time.
+const HELD_FROM_MANAGED_PORTS_RATE: u32 = 100;
+
+/// Packet mark of held packets Portcullis has judged: those from a managed container's
+/// port that the rules still don't take for its own when they come back are denied as from
+/// an unknown source.
+pub const HOLD_CHECKED_MARK: u32 = 0x7063_0007;
 
 /// Packet marks of the verdicts on connections whose names are checked: the connection is
 /// allowed; it is allowed but its client's data stays watched (plain HTTP, whose every
@@ -2346,20 +2356,35 @@ fn render_unknown_sources(
         );
     }
     // From a managed container's port, but not with its own address and MAC: denied at once.
+    // With a hold, only once Portcullis has looked at it: a frame the rules miss while an
+    // update is being committed can be the container's own after all, and is replayed.
     if view.holds(ports) {
-        render_denied_frames(
-            out,
-            options,
-            monitor,
-            &[on_bridges(), Expr::lookup(&[Key::Iifname], ports.name())],
-            "source",
-        );
+        let from_ports = || vec![on_bridges(), Expr::lookup(&[Key::Iifname], ports.name())];
+        let mut selector = from_ports();
+        if queue.is_some() {
+            // Beyond a rate, such as a container flooding with spoofed sources, they aren't
+            // held: that would fill the queue that holds the first packets of new containers.
+            let mut over = from_ports();
+            over.extend([
+                Expr::Limit {
+                    rate: HELD_FROM_MANAGED_PORTS_RATE,
+                    burst: Some(HELD_FROM_MANAGED_PORTS_RATE),
+                    over: true,
+                },
+                Expr::SetMark(HOLD_CHECKED_MARK),
+            ]);
+            out.rule(base, over);
+            selector.push(Expr::cmp(Key::Mark, Value::Mark(HOLD_CHECKED_MARK)));
+        }
+        render_denied_frames(out, options, monitor, &selector, "source");
     }
     if let Some(queue) = queue {
         // A port no managed container has (yet): most likely a container that just started,
         // or that got the address of a removed one, and that Portcullis hasn't applied rules
         // for. Hold the packet until Portcullis knows the container; if the source stays
         // unknown, it is denied (or in monitor mode reported) above once the hold expires.
+        // From a managed container's port, Portcullis decides at once: the container's own
+        // frame is replayed, anything else comes back marked to be denied above.
         // In monitor mode the queue fails open.
         for ether_type in [Value::EtherIp, Value::EtherArp] {
             out.rule(
@@ -5161,7 +5186,17 @@ add chain bridge portcullis arp_check_monitor
             &script,
             &["add set bridge portcullis arp_by_port { type ifname . ether_addr . ether_addr . ipv4_addr; elements = { \"veth0a1b2c3\" . 02:42:ac:12:00:02 . 02:42:ac:12:00:02 . 0.0.0.0, \"veth0a1b2c3\" . 02:42:ac:12:00:02 . 02:42:ac:12:00:02 . 172.18.0.2 }; }".into(), "add rule bridge portcullis prerouting iifname . ether saddr . arp saddr ether . arp saddr ip @arp_by_port accept".into()],
         );
-        // Anything else from web's port is denied at once, not held.
+        // Without a hold, anything else from web's port is denied at once.
+        assert!(
+            script.contains(&denied_frames(
+                "meta ibrname @enforced_bridges iifname @enforced_ports",
+                'd',
+            )),
+            "{script}"
+        );
+        // With one, it is held first: a frame the rules miss while an update is being
+        // committed may be web's own. Portcullis replays it marked as looked at, and the
+        // rules deny it at once if they still don't take it for web's.
         let options = Options {
             source_queue: Some(9),
             ..OPTIONS
@@ -5171,13 +5206,22 @@ add chain bridge portcullis arp_check_monitor
             &script,
             &["add set bridge portcullis enforced_ports { type ifname; elements = { \"veth0a1b2c3\" }; }".into()],
         );
-        let known_port = denied_frames(
+        let unchecked = denied_frames(
             "meta ibrname @enforced_bridges iifname @enforced_ports",
+            'd',
+        );
+        assert!(!script.contains(&unchecked), "{script}");
+        let known_port = denied_frames(
+            "meta ibrname @enforced_bridges iifname @enforced_ports meta mark 0x70630007",
             'd',
         );
         let held = "add rule bridge portcullis prerouting meta ibrname @enforced_bridges ether type ip queue num 9";
         let position = |text: &str| script.find(text).unwrap_or(usize::MAX);
         assert!(position(&known_port) < position(held), "{script}");
+        // Beyond a rate, they are marked to be denied at once: a container flooding with
+        // spoofed sources would otherwise fill the queue that holds new containers' packets.
+        let flood = "add rule bridge portcullis prerouting meta ibrname @enforced_bridges iifname @enforced_ports limit rate over 100/second burst 100 packets meta mark set 0x70630007\n";
+        assert!(position(flood) < position(&known_port), "{script}");
         // Unless it was held before, and its hold ran out before Portcullis knew the port:
         // that isn't taken for spoofing.
         let expired = denied_frames_as(

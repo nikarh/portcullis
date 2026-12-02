@@ -306,6 +306,12 @@ impl Directory {
         expected.or_else(|| self.read().sources.by_port.get(&index).cloned())
     }
 
+    /// Whether bridge port `index` is a managed container's in the rules applied.
+    #[must_use]
+    pub fn manages_port(&self, index: u32) -> bool {
+        self.read().sources.by_port.contains_key(&index)
+    }
+
     fn incoming(&self) -> std::sync::RwLockReadGuard<'_, Sources> {
         self.incoming.read().unwrap_or_else(PoisonError::into_inner)
     }
@@ -641,6 +647,37 @@ mod tests {
         // Refused: the rules in place are web's.
         directory.forget_expected();
         assert_eq!(container(&directory).as_deref(), Some("web"));
+    }
+
+    /// The packet hold judges packets from a port by the rules in place: a port of rules
+    /// still being applied isn't managed yet.
+    #[test]
+    fn tells_the_ports_of_the_rules_in_place() {
+        let mut state = test_support::icc_state();
+        state.set_ports(
+            [(
+                ip("172.18.0.2"),
+                crate::model::BridgePort {
+                    name: "veth0a1b2c3".to_string(),
+                    index: 9,
+                },
+            )]
+            .into(),
+            std::collections::HashSet::new(),
+        );
+        let plan = std::sync::Arc::new(Plan::build(
+            &state,
+            &mut MockResolver::default(),
+            &[],
+            false,
+        ));
+        let directory = Directory::default();
+        directory.expect(&plan);
+        assert!(directory.by_port(9).is_some());
+        assert!(!directory.manages_port(9));
+        directory.update(&plan);
+        assert!(directory.manages_port(9));
+        assert!(!directory.manages_port(10));
     }
 
     #[test]
