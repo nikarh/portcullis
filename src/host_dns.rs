@@ -508,6 +508,105 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_files_again_when_their_directory_goes_and_comes_back() {
+        let directory = std::env::temp_dir().join(format!(
+            "portcullis-host-dns-recreated-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(directory.join("etc")).expect("directory");
+        let resolv_conf = directory.join("etc/resolv.conf");
+        fs::write(&resolv_conf, "nameserver 10.0.0.1\n").expect("resolv.conf");
+        let (changed, changes) = crossbeam_channel::unbounded();
+        let mut dns = HostDns::watch_paths(
+            [
+                resolv_conf.clone(),
+                directory.join("systemd.conf"),
+                directory.join("daemon.json"),
+            ],
+            changed,
+        );
+        dns.refresh();
+        assert_eq!(dns.resolvers(), [ip("10.0.0.1")]);
+
+        fs::remove_dir_all(directory.join("etc")).expect("remove");
+        refresh_until(&mut dns, &changes, |dns| dns.resolvers().is_empty());
+        // The directory is watched for again: what it has when it comes back is read...
+        fs::create_dir_all(directory.join("etc")).expect("directory");
+        fs::write(&resolv_conf, "nameserver 10.0.0.2\n").expect("resolv.conf");
+        refresh_until(&mut dns, &changes, |dns| {
+            dns.resolvers() == [ip("10.0.0.2")]
+        });
+        // ...and its changes after that.
+        fs::write(&resolv_conf, "nameserver 10.0.0.3\n").expect("resolv.conf");
+        refresh_until(&mut dns, &changes, |dns| {
+            dns.resolvers() == [ip("10.0.0.3")]
+        });
+        assert!(
+            !dns.news.blind.load(Ordering::Acquire),
+            "everything watched"
+        );
+        fs::remove_dir_all(&directory).expect("cleanup");
+    }
+
+    #[test]
+    fn takes_lost_reports_and_reports_of_a_directory_itself_as_changes() {
+        let directory = std::env::temp_dir().join(format!(
+            "portcullis-host-dns-reports-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).expect("directory");
+        let news = Arc::new(News {
+            changed: AtomicBool::new(false),
+            blind: AtomicBool::new(false),
+        });
+        let mut watcher = Watcher {
+            inotify: Inotify::init(InitFlags::IN_CLOEXEC).expect("inotify"),
+            paths: Arc::new([
+                directory.join("resolv.conf"),
+                directory.join("systemd.conf"),
+                directory.join("daemon.json"),
+            ]),
+            names: HashMap::new(),
+            news,
+        };
+        watcher.watch();
+        let (&watched, _) = watcher.names.iter().next().expect("the directory watched");
+        let event = |wd, mask, name: Option<&str>| InotifyEvent {
+            wd,
+            mask,
+            cookie: 0,
+            name: name.map(OsString::from),
+        };
+        // Lost reports: whatever they were about.
+        let other = watcher
+            .inotify
+            .add_watch(&std::env::temp_dir(), AddWatchFlags::IN_CREATE)
+            .expect("watch");
+        assert!(watcher.concerns(&event(other, AddWatchFlags::IN_Q_OVERFLOW, None)));
+        // The directory itself removed or moved, and its watch gone.
+        for mask in [
+            AddWatchFlags::IN_DELETE_SELF,
+            AddWatchFlags::IN_MOVE_SELF,
+            AddWatchFlags::IN_IGNORED,
+        ] {
+            assert!(watcher.concerns(&event(watched, mask, None)), "{mask:?}");
+        }
+        // Its files: only those that matter.
+        assert!(watcher.concerns(&event(
+            watched,
+            AddWatchFlags::IN_MOVED_TO,
+            Some("resolv.conf")
+        )));
+        assert!(!watcher.concerns(&event(watched, AddWatchFlags::IN_MOVED_TO, Some("hosts"))));
+        // Another directory's, as of a watch no longer wanted.
+        assert!(!watcher.concerns(&event(other, AddWatchFlags::IN_IGNORED, None)));
+        assert!(!watcher.concerns(&event(other, AddWatchFlags::IN_CREATE, Some("resolv.conf"))));
+        fs::remove_dir_all(&directory).expect("cleanup");
+    }
+
+    #[test]
     fn reads_the_files_on_every_refresh_when_they_arent_all_watched() {
         let directory =
             std::env::temp_dir().join(format!("portcullis-host-dns-blind-{}", std::process::id()));

@@ -5565,6 +5565,8 @@ add chain bridge portcullis arp_check_monitor
         found: Mutex<Option<Found>>,
         /// Batches fail while they contain this.
         failing: Mutex<Option<String>>,
+        /// Batches given to the kernel, taken or not.
+        attempts: std::sync::atomic::AtomicUsize,
         /// What the next batch makes appear, as if it created the tables.
         creates: Mutex<Option<Found>>,
     }
@@ -5586,6 +5588,8 @@ add chain bridge portcullis arp_check_monitor
 
     impl NftRunner for RecordingRunner {
         fn run(&self, batch: &Batch) -> Result<(), FirewallError> {
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let script = batch.to_string();
             let failing = self.failing.lock().expect("lock");
             if failing
@@ -5709,68 +5713,80 @@ add chain bridge portcullis arp_check_monitor
         }
     }
 
-    /// Packets held for an update's rules are let through (`in_place`) once the kernel took
-    /// them, and only then: never for rules refused, nor for an update that changed nothing.
+    /// What `apply_with` calls, with how many batches the kernel had been given (taken or
+    /// not) at the time.
+    #[derive(Debug, PartialEq)]
+    enum Call {
+        Before(usize),
+        InPlace(usize),
+    }
+
+    /// `apply_with` on `firewall`, recording its calls of `before` and `in_place` in `calls`.
+    fn apply_recording(
+        firewall: &NftablesFirewall<RecordingRunner>,
+        state: &RuntimeState,
+        resolver: &mut MockResolver,
+        calls: &Mutex<Vec<Call>>,
+    ) -> Result<Update, FirewallError> {
+        let attempts = || {
+            firewall
+                .runner
+                .attempts
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let record = |call| calls.lock().expect("lock").push(call);
+        firewall.apply_with(
+            state,
+            resolver,
+            &[],
+            false,
+            |_| record(Call::Before(attempts())),
+            |_| record(Call::InPlace(attempts())),
+        )
+    }
+
+    /// `before` is called once per update, before its batch goes to the kernel (also when
+    /// it is refused), and packets held for an update's rules are let through (`in_place`)
+    /// once the kernel took them, and only then: never for rules refused. Neither is called
+    /// for an update that changes nothing.
     #[test]
     fn takes_the_rules_as_in_place_only_once_the_kernel_has_them() {
+        use Call::{Before, InPlace};
         let firewall = NftablesFirewall::new(RecordingRunner::default(), OPTIONS);
         let mut resolver = MockResolver::default();
-        // How many batches the kernel had taken each time `in_place` was called.
         let calls = Mutex::new(Vec::new());
-        let apply = |state: &RuntimeState, resolver: &mut MockResolver| {
-            firewall.apply_with(
-                state,
-                resolver,
-                &[],
-                false,
-                |_| {},
-                |_| {
-                    calls
-                        .lock()
-                        .expect("lock")
-                        .push(firewall.runner.scripts.lock().expect("lock").len());
-                },
-            )
-        };
         let state = test_support::icc_state();
-        apply(&state, &mut resolver).expect("apply");
-        assert_eq!(*calls.lock().expect("lock"), [1]);
+        apply_recording(&firewall, &state, &mut resolver, &calls).expect("apply");
+        assert_eq!(*calls.lock().expect("lock"), [Before(0), InPlace(1)]);
         // Nothing changed: nothing put in place.
-        apply(&state, &mut resolver).expect("apply");
-        assert_eq!(*calls.lock().expect("lock"), [1]);
+        apply_recording(&firewall, &state, &mut resolver, &calls).expect("apply");
+        assert_eq!(*calls.lock().expect("lock"), [Before(0), InPlace(1)]);
         // Refused: the rules in place are the earlier ones.
         *firewall.runner.failing.lock().expect("lock") = Some("add rule".into());
-        apply(&test_support::hostname_state(), &mut resolver).expect_err("refused");
-        assert_eq!(*calls.lock().expect("lock"), [1]);
+        let hostname = test_support::hostname_state();
+        apply_recording(&firewall, &hostname, &mut resolver, &calls).expect_err("refused");
+        assert_eq!(
+            *calls.lock().expect("lock"),
+            [Before(0), InPlace(1), Before(1)]
+        );
         *firewall.runner.failing.lock().expect("lock") = None;
-        apply(&test_support::hostname_state(), &mut resolver).expect("apply");
-        assert_eq!(*calls.lock().expect("lock"), [1, 2]);
+        apply_recording(&firewall, &hostname, &mut resolver, &calls).expect("apply");
+        assert_eq!(
+            *calls.lock().expect("lock"),
+            [Before(0), InPlace(1), Before(1), Before(2), InPlace(3)]
+        );
 
-        // Rules found in place that the update can't change are replaced: once, after the
-        // replacement is in.
+        // Rules found in place that the update can't change are replaced: `before` once,
+        // ahead of the first try, and `in_place` once, after the replacement is in.
         let runner = RecordingRunner::with_tables(previous_run());
         *runner.failing.lock().expect("lock") = Some("delete chain inet portcullis egress7".into());
         let firewall = NftablesFirewall::new(runner, OPTIONS);
         firewall.restore().expect("restore");
         let calls = Mutex::new(Vec::new());
-        firewall
-            .apply_with(
-                &test_support::hostname_state(),
-                &mut resolver,
-                &[],
-                false,
-                |_| {},
-                |_| {
-                    calls
-                        .lock()
-                        .expect("lock")
-                        .push(firewall.runner.scripts.lock().expect("lock").clone());
-                },
-            )
-            .expect("apply");
-        let calls = calls.into_inner().expect("lock");
-        assert_eq!(calls.len(), 1);
-        assert!(calls[0].len() == 1 && calls[0][0].contains("delete table inet portcullis"));
+        apply_recording(&firewall, &hostname, &mut resolver, &calls).expect("apply");
+        assert_eq!(calls.into_inner().expect("lock"), [Before(0), InPlace(2)]);
+        let scripts = firewall.runner.scripts.lock().expect("lock");
+        assert!(scripts.len() == 1 && scripts[0].contains("delete table inet portcullis"));
     }
 
     #[test]
