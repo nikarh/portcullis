@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::dns::normalize;
-use crate::firewall::{Destination, HostSet, Plan, Rule, SET_PREFIX_V4, SET_PREFIX_V6};
+use crate::firewall::{Destination, HostSet, HostSetId, Plan, Rule, SET_PREFIX_V4, SET_PREFIX_V6};
 use crate::model::{MacAddress, PortState, Service, Strictness};
 use crate::pattern::NamePattern;
 
@@ -41,8 +41,6 @@ pub struct SourceInfo {
     pub domains: Option<Vec<NamePattern>>,
     /// The container's `host:` rules, whose connections have to ask for their names.
     pub names: Arc<[NameRule]>,
-    /// Where the source is among the sources of the plan it is of.
-    pub position: usize,
 }
 
 /// A `host:` rule: connections for `service` to the addresses of the hostname set `set`
@@ -63,33 +61,52 @@ pub struct NameRule {
 struct Sources {
     /// The plan they are of, when `expect` found them for it.
     plan: Option<Arc<Plan>>,
-    sources: HashMap<IpAddr, Arc<SourceInfo>>,
+    /// Each source, with where it is among the sources of the plan.
+    sources: HashMap<IpAddr, (Arc<SourceInfo>, usize)>,
     by_mac: HashMap<MacAddress, (IpAddr, Arc<SourceInfo>)>,
     /// Interface index of a bridge port to the container behind it.
     by_port: HashMap<u32, (IpAddr, Arc<SourceInfo>)>,
 }
 
 impl Sources {
-    fn of(plan: &Plan) -> Self {
+    /// What is known about the sources of `plan`. What `previous` (the sources of another
+    /// plan) has about a source that hasn't changed is taken over rather than made again:
+    /// an update usually changes few of them.
+    fn of(plan: &Plan, previous: Option<(&Plan, &Self)>) -> Self {
         let ipv6_networks: std::collections::HashSet<&str> = plan
             .bridges
             .iter()
             .filter(|bridge| bridge.ipv6)
             .map(|bridge| bridge.network.as_str())
             .collect();
-        let mut sources = Self::default();
+        let count = plan.sources.len();
+        let mut sources = Self {
+            plan: None,
+            sources: HashMap::with_capacity(count),
+            by_mac: HashMap::with_capacity(count),
+            by_port: HashMap::with_capacity(count),
+        };
         for (position, source) in plan.sources.iter().enumerate() {
-            let info = Arc::new(SourceInfo {
-                container: source.container.to_string(),
-                network: source.network.clone(),
-                mac: source.mac,
-                port: source.port.map(|port| port.index),
-                monitor: source.monitor,
-                quarantine: source.quarantine,
-                ipv6_network: ipv6_networks.contains(source.network.as_str()),
-                domains: source.domains.clone(),
-                names: name_rules(plan, source),
-                position,
+            let ipv6_network = ipv6_networks.contains(source.network.as_str());
+            let unchanged = previous.and_then(|(previous_plan, previous)| {
+                let (info, at) = previous.sources.get(&source.address)?;
+                let before = previous_plan.sources.get(*at)?;
+                (info.ipv6_network == ipv6_network
+                    && same_source(previous_plan, before, plan, source))
+                .then(|| Arc::clone(info))
+            });
+            let info = unchanged.unwrap_or_else(|| {
+                Arc::new(SourceInfo {
+                    container: source.container.to_string(),
+                    network: source.network.clone(),
+                    mac: source.mac,
+                    port: source.port.map(|port| port.index),
+                    monitor: source.monitor,
+                    quarantine: source.quarantine,
+                    ipv6_network,
+                    domains: source.domains.clone(),
+                    names: name_rules(plan, source),
+                })
             });
             if let Some(mac) = source.mac {
                 sources
@@ -101,7 +118,7 @@ impl Sources {
                     .by_port
                     .insert(port, (source.address, Arc::clone(&info)));
             }
-            sources.sources.insert(source.address, info);
+            sources.sources.insert(source.address, (info, position));
         }
         sources
     }
@@ -117,6 +134,13 @@ struct Snapshot {
     sources: Sources,
     /// The plan applied, for its bridges and hostname sets.
     plan: Option<Arc<Plan>>,
+}
+
+impl Snapshot {
+    /// The plan applied and its sources, to take over what is the same in the next.
+    fn previous(&self) -> Option<(&Plan, &Sources)> {
+        Some((self.plan.as_deref()?, &self.sources))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -141,9 +165,12 @@ impl Directory {
     /// before its rules are applied: the kernel logs packets of the new rules as soon as
     /// they are in place, before `update`. The packet hold still waits for `update`.
     pub fn expect(&self, plan: &Arc<Plan>) {
-        let incoming = Sources {
-            plan: Some(Arc::clone(plan)),
-            ..Sources::of(plan)
+        let incoming = {
+            let snapshot = self.read();
+            Sources {
+                plan: Some(Arc::clone(plan)),
+                ..Sources::of(plan, snapshot.previous())
+            }
         };
         *self
             .incoming
@@ -153,7 +180,15 @@ impl Directory {
 
     /// Take over the containers, bridges and hostname sets of the applied plan, and what
     /// `expect` found about its sources (found again if `expect` was given another plan).
+    #[cfg(test)]
     pub fn update(&self, plan: &Arc<Plan>) {
+        self.update_then(plan, || {});
+    }
+
+    /// [`Self::update`], calling `updated` as soon as lookups find the plan's sources, before
+    /// what is left to do: forgetting what was observed for addresses that changed hands,
+    /// and dropping what was known about the plan before.
+    pub fn update_then(&self, plan: &Arc<Plan>, updated: impl FnOnce()) {
         let mut current = self
             .snapshot
             .write()
@@ -172,25 +207,38 @@ impl Directory {
                     ..expected
                 }
             } else {
-                Sources::of(plan)
+                Sources::of(plan, current.previous())
             }
         };
+        let replaced = std::mem::replace(
+            &mut *current,
+            Snapshot {
+                sources,
+                plan: Some(Arc::clone(plan)),
+            },
+        );
+        drop(current);
+        updated();
         // Addresses get reused: forget what was observed for an address once it belongs to
         // another container, or to none.
-        let reassigned: Vec<IpAddr> = current
-            .sources
-            .sources
-            .iter()
-            .filter(|(address, info)| {
-                sources.sources.get(address).map(|now| &now.container) != Some(&info.container)
-            })
-            .map(|(address, _)| *address)
-            .collect();
-        *current = Snapshot {
-            sources,
-            plan: Some(Arc::clone(plan)),
+        let reassigned: Vec<IpAddr> = {
+            let current = self.read();
+            replaced
+                .sources
+                .sources
+                .iter()
+                .filter(|(address, (info, _))| {
+                    current
+                        .sources
+                        .sources
+                        .get(address)
+                        .map(|(now, _)| &now.container)
+                        != Some(&info.container)
+                })
+                .map(|(address, _)| *address)
+                .collect()
         };
-        drop(current);
+        drop(replaced);
         if !reassigned.is_empty() {
             self.observations
                 .lock()
@@ -211,7 +259,11 @@ impl Directory {
     /// The source with `address` in the rules applied.
     #[must_use]
     pub fn source(&self, address: IpAddr) -> Option<Arc<SourceInfo>> {
-        self.read().sources.sources.get(&address).cloned()
+        self.read()
+            .sources
+            .sources
+            .get(&address)
+            .map(|(info, _)| Arc::clone(info))
     }
 
     /// The container to attribute a packet from or to `address` to: a source of the rules
@@ -219,7 +271,11 @@ impl Directory {
     /// first: `update` takes them over while the snapshot is locked.
     #[must_use]
     pub fn attributed(&self, address: IpAddr) -> Option<Arc<SourceInfo>> {
-        let expected = self.incoming().sources.get(&address).cloned();
+        let expected = self
+            .incoming()
+            .sources
+            .get(&address)
+            .map(|(info, _)| Arc::clone(info));
         expected.or_else(|| self.source(address))
     }
 
@@ -237,8 +293,8 @@ impl Directory {
             .sources
             .sources
             .values()
-            .find(|info| info.container == name)
-            .cloned()
+            .find(|(info, _)| info.container == name)
+            .map(|(info, _)| Arc::clone(info))
     }
 
     /// The container behind a bridge port, given the port's interface index, with its
@@ -294,13 +350,13 @@ impl Directory {
     #[must_use]
     pub fn rule_hosts(&self, source: IpAddr) -> Vec<(String, Duration)> {
         let snapshot = self.read();
-        let (Some(plan), Some(info)) = (
+        let (Some(plan), Some((_, position))) = (
             snapshot.plan.as_deref(),
             snapshot.sources.sources.get(&source),
         ) else {
             return Vec::new();
         };
-        let Some(source) = plan.sources.get(info.position) else {
+        let Some(source) = plan.sources.get(*position) else {
             return Vec::new();
         };
         let mut hosts: Vec<(String, Duration)> = plan
@@ -389,6 +445,45 @@ impl Directory {
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Snapshot> {
         self.snapshot.read().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Whether what [`SourceInfo`] tells about `source` of `plan` is the same as about `before`
+/// of `previous`: all of it but whether its network has IPv6, which the plan's bridges tell.
+fn same_source(
+    previous: &Plan,
+    before: &crate::firewall::Source,
+    plan: &Plan,
+    source: &crate::firewall::Source,
+) -> bool {
+    before.container == source.container
+        && before.network == source.network
+        && before.mac == source.mac
+        && before.port.map(|port| port.index) == source.port.map(|port| port.index)
+        && before.monitor == source.monitor
+        && before.quarantine == source.quarantine
+        && before.domains == source.domains
+        && before.name_checks == source.name_checks
+        && host_rules(previous, before).eq(host_rules(plan, source))
+}
+
+/// The `host:` rules of `source`, as `name_rules` finds them: by hostname set, as sets
+/// are numbered anew in every plan.
+fn host_rules<'a>(
+    plan: &'a Plan,
+    source: &'a crate::firewall::Source,
+) -> impl Iterator<Item = Option<(HostSetId, &'a NamePattern, Service, bool)>> {
+    plan.egress_rules(source)
+        .iter()
+        .filter_map(move |rule| match rule {
+            Rule::Accept {
+                destination: Destination::Host { set, strict },
+                service,
+            } => Some(
+                plan.host_set(*set)
+                    .map(|set| (set.id, &set.pattern, *service, *strict)),
+            ),
+            _ => None,
+        })
 }
 
 /// The `host:` rules of `source` whose connections have to ask for their names.
@@ -582,12 +677,87 @@ mod tests {
         let mac = test_support::mac_of("172.18.0.2").expect("mac");
         let (_, by_mac) = directory.by_mac(mac).expect("by MAC");
         assert!(std::sync::Arc::ptr_eq(&by_mac, &web));
-        // What it expected for another plan isn't taken.
+        // What it expected for another plan isn't taken: found again, from what it knew.
         directory.expect(&std::sync::Arc::default());
-        directory.update(&plan);
+        let other = std::sync::Arc::new(Plan::build(
+            &test_support::icc_state(),
+            &mut MockResolver::default(),
+            &[],
+            false,
+        ));
+        directory.update(&other);
         let again = directory.source(ip("172.18.0.2")).expect("web");
-        assert!(!std::sync::Arc::ptr_eq(&again, &web));
-        assert_eq!(*again, *web);
+        assert!(std::sync::Arc::ptr_eq(&again, &web));
+    }
+
+    /// What is known about a source is made anew when it changed, and taken over from the
+    /// rules in place when not, however the sources and hostname sets move in the plan.
+    #[test]
+    fn takes_over_what_it_knew_of_sources_that_stayed_the_same() {
+        use crate::firewall::test_support::{add_container, policy, tcp};
+        use crate::model::{EgressRule, EgressTarget, IccMode};
+        let plan = |state: &crate::model::RuntimeState| {
+            std::sync::Arc::new(Plan::build(state, &mut MockResolver::default(), &[], false))
+        };
+        let host = |name: &str| EgressRule {
+            target: EgressTarget::Hostname(NamePattern::host(name)),
+            services: vec![tcp(443)],
+        };
+        let directory = Directory::default();
+        let before = test_support::shared_hostname_state();
+        directory.update(&plan(&before));
+        let web = directory.source(ip("172.18.0.2")).expect("web");
+        let worker = directory.source(ip("172.18.0.3")).expect("worker");
+
+        // `worker` asks for another hostname now, and a container comes first in the plan,
+        // with a hostname set of its own.
+        let mut after = test_support::hostname_state();
+        add_container(
+            &mut after,
+            "aaa",
+            "first",
+            &[("net0", "172.18.0.4", &[])],
+            policy(IccMode::Deny, vec![host("first.example.com")]),
+        );
+        add_container(
+            &mut after,
+            "def",
+            "worker",
+            &[("net0", "172.18.0.3", &[])],
+            policy(IccMode::Deny, vec![host("other.example.com")]),
+        );
+        let after = plan(&after);
+        directory.expect(&after);
+        directory.update(&after);
+        let web_now = directory.source(ip("172.18.0.2")).expect("web");
+        assert!(std::sync::Arc::ptr_eq(&web_now, &web), "web is the same");
+        let worker_now = directory.source(ip("172.18.0.3")).expect("worker");
+        assert!(!std::sync::Arc::ptr_eq(&worker_now, &worker));
+        assert_eq!(
+            worker_now
+                .names
+                .iter()
+                .map(|rule| rule.pattern.clone())
+                .collect::<Vec<_>>(),
+            [NamePattern::host("other.example.com")]
+        );
+        assert_eq!(
+            directory.source(ip("172.18.0.4")).expect("first").container,
+            "first"
+        );
+        // Each as found from scratch, and found where it is in the plan.
+        let scratch = Sources::of(&after, None);
+        for (address, (info, _)) in &scratch.sources {
+            assert_eq!(directory.source(*address).as_deref(), Some(&**info));
+        }
+        assert_eq!(
+            directory.rule_hosts(ip("172.18.0.3")),
+            [("other.example.com".to_string(), test_support::HOLD)]
+        );
+        assert_eq!(
+            directory.rule_hosts(ip("172.18.0.2")),
+            [(test_support::HOST.to_string(), test_support::HOLD)]
+        );
     }
 
     #[test]

@@ -346,7 +346,6 @@ mod tests {
             ipv6_network: false,
             domains: None,
             names: std::sync::Arc::from([]),
-            position: 0,
         };
         assert!(sent_by(&held(Some(7)), &info(PortState::Known(7))));
         assert!(!sent_by(&held(Some(8)), &info(PortState::Known(7))));

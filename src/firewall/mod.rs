@@ -16,10 +16,9 @@ pub use nftables::{
     DenyAction, HOLD_EXPIRED_MARK, LOG_PREFIX, LogAllowed, NAME_ALLOWED_MARK, NAME_DENIED_MARK,
     NAME_WATCH_MARK, NameChecks, NftablesFirewall, Options, Restored, Update,
 };
-#[cfg(test)]
-pub use plan::HostSetId;
 pub use plan::{
-    Destination, HostSet, PRIVATE_V4, PRIVATE_V6, Plan, Rule, SET_PREFIX_V4, SET_PREFIX_V6, Source,
+    Destination, HostSet, HostSetId, PRIVATE_V4, PRIVATE_V6, Plan, Rule, SET_PREFIX_V4,
+    SET_PREFIX_V6, Source,
 };
 pub use ruleset::TABLE_NAME;
 

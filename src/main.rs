@@ -596,10 +596,7 @@ impl Applier {
                     directory.expect(plan);
                 },
                 // Before anything else: packets held for the rules go through them.
-                |plan| {
-                    directory.update(plan);
-                    source_hold.rules_applied();
-                },
+                |plan| directory.update_then(plan, || source_hold.rules_applied()),
             )
         };
         if self.owners_writer.take_failed() {

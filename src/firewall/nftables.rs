@@ -3967,8 +3967,9 @@ mod tests {
                             sent.set(Some(started.elapsed()));
                         },
                         |plan| {
-                            directory.update(plan);
-                            released.set(Some(started.elapsed()));
+                            directory.update_then(plan, || {
+                                released.set(Some(started.elapsed()));
+                            });
                         },
                     )
                     .expect("apply");
