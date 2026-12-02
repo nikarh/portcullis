@@ -3931,11 +3931,18 @@ mod tests {
         assert!(shared, "no element was put in by two sources");
     }
 
-    /// How long planning, and planning and rendering, an update that adds a container to
-    /// `count` take. `cargo test --release measure_ -- --ignored --nocapture`.
+    /// How long an update that adds a container to `count` takes, without the kernel:
+    /// planning; planning and rendering; up to the batch, with the directory told what to
+    /// expect; and up to letting held packets through, with the directory updated.
+    /// `cargo test --release measure_ -- --ignored --nocapture`.
     #[test]
     #[ignore = "a measurement, not a test"]
     fn measure_updates_that_add_a_container() {
+        use std::cell::Cell;
+        let median = |times: &mut Vec<Duration>| {
+            times.sort_unstable();
+            times[times.len() / 2]
+        };
         for count in [50, 300] {
             let state = latency_state(count + 1);
             let mut without = state.clone();
@@ -3944,34 +3951,51 @@ mod tests {
                 container_id: last.into(),
             });
             let firewall = NftablesFirewall::new(NullRunner, OPTIONS);
+            let directory = crate::directory::Directory::default();
             let mut resolver = MockResolver::default();
-            firewall
-                .apply(&without, &mut resolver, &[], false)
-                .expect("apply");
-            let (mut plans, mut updates) = (Vec::new(), Vec::new());
+            let (rendered, sent, released) = (Cell::new(None), Cell::new(None), Cell::new(None));
+            let mut apply = |state: &RuntimeState, started: Instant| {
+                firewall
+                    .apply_with(
+                        state,
+                        &mut resolver,
+                        &[],
+                        false,
+                        |plan| {
+                            rendered.set(Some(started.elapsed()));
+                            directory.expect(plan);
+                            sent.set(Some(started.elapsed()));
+                        },
+                        |plan| {
+                            directory.update(plan);
+                            released.set(Some(started.elapsed()));
+                        },
+                    )
+                    .expect("apply");
+            };
+            apply(&without, Instant::now());
+            let mut times: [Vec<Duration>; 4] = Default::default();
             for _ in 0..200 {
                 let started = Instant::now();
-                let plan = Plan::build(&state, &mut resolver, &[], false);
-                plans.push(started.elapsed());
+                let plan = Plan::build(&state, &mut MockResolver::default(), &[], false);
+                times[0].push(started.elapsed());
                 drop(plan);
-                for (added, current) in [(true, &state), (false, &without)] {
-                    let started = Instant::now();
-                    firewall
-                        .apply(current, &mut resolver, &[], false)
-                        .expect("apply");
-                    if added {
-                        updates.push(started.elapsed());
-                    }
+                apply(&state, Instant::now());
+                for (times, at) in times[1..].iter_mut().zip([&rendered, &sent, &released]) {
+                    times.push(at.take().expect("called"));
                 }
+                apply(&without, Instant::now());
             }
-            plans.sort_unstable();
-            updates.sort_unstable();
+            let [plans, renders, batches, releases] = &mut times;
             let _ = std::io::Write::write_fmt(
                 &mut std::io::stderr(),
                 format_args!(
-                    "{count} containers, adding one: plan {:?}, plan and render {:?} (medians)\n",
-                    plans[plans.len() / 2],
-                    updates[updates.len() / 2]
+                    "{count} containers, adding one (medians): plan {:?}, plan and render {:?}, \
+                     to the batch {:?}, to the release {:?}\n",
+                    median(plans),
+                    median(renders),
+                    median(batches),
+                    median(releases),
                 ),
             );
         }
