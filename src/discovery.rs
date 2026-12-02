@@ -334,16 +334,6 @@ fn list_scopes(cgroup_root: &Path, parent: usize, out: &mut Vec<(String, PathBuf
     }
 }
 
-/// Docker's containers' cgroups, with the inode of each cgroup's directory.
-#[cfg(test)]
-fn docker_scopes(cgroup_root: &Path) -> Vec<(String, PathBuf, u64)> {
-    let mut scopes = Vec::new();
-    for parent in 0..PARENTS.len() {
-        list_scopes(cgroup_root, parent, &mut scopes);
-    }
-    scopes
-}
-
 /// Docker's containers' cgroups, kept from the kernel's reports of directories created and
 /// removed in their parents (inotify), rather than listed every time a container is looked
 /// for: listing them takes the cgroup lock, which a container starting holds a lot, and
@@ -683,7 +673,15 @@ mod tests {
         fs::write(scope.join("cgroup.procs"), "").expect("procs");
         fs::write(nested.join("cgroup.procs"), "42\n43\n").expect("procs");
 
-        let scopes = docker_scopes(&root);
+        // As discovery takes them: from the watched parents, and from those that aren't
+        // (`docker`, which isn't there).
+        let mut cgroups = CgroupScopes::new(root.clone());
+        cgroups.refresh();
+        let mut scopes: Vec<(String, PathBuf, u64)> = cgroups
+            .iter()
+            .map(|(id, path, inode)| (id.to_string(), path.to_path_buf(), inode))
+            .collect();
+        cgroups.list_unwatched(&mut scopes);
         let inode = fs::metadata(&scope)
             .map(|metadata| std::os::unix::fs::MetadataExt::ino(&metadata))
             .expect("inode");
