@@ -3911,7 +3911,7 @@ mod tests {
             let sources = crate::directory::Directory::default();
             let mut owners = crate::owners::Owners::load(directory.join("owners")).expect("owners");
             let writer = crate::owners::OwnersWriter::spawn();
-            let mut known = HashMap::new();
+            let mut known = HashMap::default();
             let mut resolver = MockResolver::default();
             let (rendered, sent, released) = (Cell::new(None), Cell::new(None), Cell::new(None));
             let mut apply = |state: &mut RuntimeState, started: Instant| {

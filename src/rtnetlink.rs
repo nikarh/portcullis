@@ -18,6 +18,7 @@ use std::path::Path;
 use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_ROUTE};
 use tracing::debug;
 
+use crate::fast_hash::FastHash;
 use crate::model::{BridgePort, ContainerId, MacAddress, RuntimeState};
 
 use crate::nfnetlink::{
@@ -636,7 +637,7 @@ pub struct PortFinder {
     socket: RouteSocket,
     table: LinkTable,
     /// The namespace of each container found with a port by the last update.
-    namespaces: HashMap<ContainerId, KnownNamespace>,
+    namespaces: HashMap<ContainerId, KnownNamespace, FastHash>,
 }
 
 /// A container's namespace, as found by an update, to tell at the next that it is still the
@@ -657,7 +658,7 @@ impl PortFinder {
         Ok(Self {
             socket: RouteSocket::open()?,
             table: LinkTable::open()?,
-            namespaces: HashMap::new(),
+            namespaces: HashMap::default(),
         })
     }
 
@@ -693,6 +694,34 @@ impl PortFinder {
     }
 }
 
+/// The host's interfaces by name, and ports by bridge and the namespace of their peer: the
+/// first of each, as a search through the list would find.
+struct LinkIndex<'a> {
+    by_name: HashMap<&'a str, u32, FastHash>,
+    by_peer: HashMap<(u32, i32), &'a Link, FastHash>,
+}
+
+impl<'a> LinkIndex<'a> {
+    fn new(links: impl IntoIterator<Item = &'a Link>) -> Self {
+        let links = links.into_iter();
+        let room = links.size_hint().0;
+        let mut index = Self {
+            by_name: HashMap::with_capacity_and_hasher(room, FastHash::default()),
+            by_peer: HashMap::with_capacity_and_hasher(room, FastHash::default()),
+        };
+        for link in links {
+            index
+                .by_name
+                .entry(link.name.as_str())
+                .or_insert(link.index);
+            if let (Some(master), Some(peer)) = (link.master, link.peer_namespace) {
+                index.by_peer.entry((master, peer)).or_insert(link);
+            }
+        }
+        index
+    }
+}
+
 /// The ports of `state`'s containers among the host's `links` (in the order of their
 /// indexes). `namespace_id` tells the ID of the namespace whose file is at a path, asked
 /// for unless `known` has it (see [`PortFinder`]). `known` is updated.
@@ -705,21 +734,16 @@ impl PortFinder {
 pub(crate) fn match_ports<'a>(
     state: &RuntimeState,
     links: impl IntoIterator<Item = &'a Link>,
-    known: &mut HashMap<ContainerId, KnownNamespace>,
+    known: &mut HashMap<ContainerId, KnownNamespace, FastHash>,
     mut namespace_id: impl FnMut(&Path) -> io::Result<Option<i32>>,
 ) -> Ports {
-    // By name, and ports by bridge and the namespace of their peer: the first of each, as
-    // a search through the list would find.
-    let mut by_name: HashMap<&str, u32> = HashMap::new();
-    let mut by_peer: HashMap<(u32, i32), &Link> = HashMap::new();
-    for link in links {
-        by_name.entry(link.name.as_str()).or_insert(link.index);
-        if let (Some(master), Some(peer)) = (link.master, link.peer_namespace) {
-            by_peer.entry((master, peer)).or_insert(link);
-        }
-    }
-    known.retain(|id, _| state.containers().contains_key(id));
-    let mut found = Ports::default();
+    let LinkIndex { by_name, by_peer } = LinkIndex::new(links);
+    let mut found = Ports {
+        ports: HashMap::with_capacity(state.containers().len()),
+        ..Ports::default()
+    };
+    // How many of `known` are of `state`'s containers: the others are of containers gone.
+    let mut current = 0;
     for container in state.containers().values() {
         if container.attachments.is_empty() {
             continue;
@@ -739,6 +763,7 @@ pub(crate) fn match_ports<'a>(
                     .is_some_and(|link| link.index == port)
         });
         let namespace = if let Some(namespace) = same {
+            current += 1;
             namespace.id
         } else {
             known.remove(&container.id);
@@ -779,6 +804,7 @@ pub(crate) fn match_ports<'a>(
             };
             if let Some(port) = by_peer.get(&(bridge, namespace)) {
                 if !known.contains_key(&container.id) {
+                    current += 1;
                     known.insert(
                         container.id.clone(),
                         KnownNamespace {
@@ -804,6 +830,9 @@ pub(crate) fn match_ports<'a>(
                 found.absent.insert(attachment.ip_address);
             }
         }
+    }
+    if known.len() > current {
+        known.retain(|id, _| state.containers().contains_key(id));
     }
     found
 }
@@ -928,7 +957,7 @@ mod tests {
             links: &[Link],
             namespace_id: impl FnMut(&Path) -> io::Result<Option<i32>>,
         ) -> Ports {
-            match_ports(state, links, &mut HashMap::new(), namespace_id)
+            match_ports(state, links, &mut HashMap::default(), namespace_id)
         }
 
         #[test]
@@ -937,7 +966,7 @@ mod tests {
             // namespace's ID is another container's now. Its old port is gone. (Docker
             // gives it another namespace file, but the same one must work too.)
             let address = test_support::ip("172.18.0.2");
-            let mut known = HashMap::new();
+            let mut known = HashMap::default();
             let before = bridge_with(&[link(7, "veth-old", Some(1), Some(4))]);
             let found = match_ports(&state(), &before, &mut known, |_| Ok(Some(4)));
             assert_eq!(
@@ -968,7 +997,7 @@ mod tests {
                 });
                 state
             };
-            let mut known = HashMap::new();
+            let mut known = HashMap::default();
             let mut asked = 0;
             let mut find = |state: &RuntimeState, links: &[Link], id: i32| {
                 let found = match_ports(state, links, &mut known, |_| {
@@ -1028,7 +1057,7 @@ mod tests {
                 .into_iter()
                 .map(|link| (link.index, link))
                 .collect();
-            let mut known = HashMap::new();
+            let mut known = HashMap::default();
             let asked = std::cell::Cell::new(0);
             let mut find = |links: &BTreeMap<u32, Link>| {
                 let found = match_ports(&state(), links.values(), &mut known, |_| {
@@ -1051,10 +1080,45 @@ mod tests {
             assert_eq!(asked.get(), 2);
         }
 
+        /// The namespace of a removed container is forgotten, also when as many containers
+        /// are known as before: another came in its place.
+        #[test]
+        fn forgets_the_namespaces_of_removed_containers() {
+            let mut known = HashMap::default();
+            let links = bridge_with(&[
+                link(7, "veth-app", Some(1), Some(4)),
+                link(8, "veth-new", Some(1), Some(5)),
+            ]);
+            let namespace_id =
+                |path: &Path| Ok(Some(if path == Path::new("/ns/app") { 4 } else { 5 }));
+            match_ports(&state(), &links, &mut known, namespace_id);
+            let mut replaced = state();
+            replaced.apply_action(RuntimeStateAction::RemoveContainer {
+                container_id: "a".to_string().into(),
+            });
+            test_support::add_container(
+                &mut replaced,
+                "b",
+                "new",
+                &[("net0", "172.18.0.3", &[])],
+                ContainerPolicy::default(),
+            );
+            let mut new = replaced.containers().get("b").cloned().expect("new");
+            new.sandbox = Some("/ns/new".to_string());
+            replaced.apply_action(RuntimeStateAction::CreateContainer {
+                container: Box::new(new),
+            });
+            match_ports(&replaced, &links, &mut known, namespace_id);
+            assert_eq!(
+                known.keys().map(ContainerId::as_str).collect::<Vec<_>>(),
+                ["b"]
+            );
+        }
+
         #[test]
         fn a_container_whose_port_is_gone_with_its_namespace_is_stopping() {
             let address = test_support::ip("172.18.0.2");
-            let mut known = HashMap::new();
+            let mut known = HashMap::default();
             let links = bridge_with(&[link(7, "veth-app", Some(1), Some(4))]);
             match_ports(&state(), &links, &mut known, |_| Ok(Some(4)));
             assert_eq!(known.len(), 1);
