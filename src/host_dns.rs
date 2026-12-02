@@ -225,6 +225,8 @@ impl Watcher {
     /// Watch the directories the files are found through as they are now, and no others.
     fn watch(&mut self) {
         let mut names: HashMap<WatchDescriptor, Vec<OsString>> = HashMap::new();
+        // Also those of attempts given up, which may watch directories no longer wanted.
+        let mut added: Vec<WatchDescriptor> = Vec::new();
         let mut blind = false;
         for attempt in 1..=WATCH_ATTEMPTS {
             let mut directories: HashMap<PathBuf, Vec<OsString>> = HashMap::new();
@@ -237,7 +239,10 @@ impl Watcher {
             for (directory, files) in directories {
                 match self.inotify.add_watch(&directory, WATCH_FLAGS) {
                     // The same directory by another path is the same watch.
-                    Ok(descriptor) => names.entry(descriptor).or_default().extend(files),
+                    Ok(descriptor) => {
+                        added.push(descriptor);
+                        names.entry(descriptor).or_default().extend(files);
+                    }
                     // Removed since it was looked up: its parent isn't watched for it to
                     // come back, so look again.
                     Err(Errno::ENOENT | Errno::ENOTDIR) if attempt < WATCH_ATTEMPTS => {
@@ -253,9 +258,12 @@ impl Watcher {
                 break;
             }
         }
-        for descriptor in self.names.keys() {
-            if !names.contains_key(descriptor) {
-                let _ = self.inotify.rm_watch(*descriptor);
+        added.sort_unstable();
+        added.dedup();
+        for descriptor in added.into_iter().chain(self.names.keys().copied()) {
+            if !names.contains_key(&descriptor) {
+                // Of one added twice, the second removal fails harmlessly.
+                let _ = self.inotify.rm_watch(descriptor);
             }
         }
         self.names = names;
