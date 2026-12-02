@@ -33,6 +33,7 @@ const RTM_GETLINK: u16 = 18;
 const RTM_NEWADDR: u16 = 20;
 const RTM_GETADDR: u16 = 22;
 const RTM_NEWNSID: u16 = 88;
+const RTM_DELNSID: u16 = 89;
 const RTM_GETNSID: u16 = 90;
 
 const IFINFOMSG_LEN: usize = 16;
@@ -275,6 +276,8 @@ impl RouteSocket {
 
 /// rtnetlink's multicast group of interface changes.
 const RTNLGRP_LINK: u32 = 1;
+/// rtnetlink's multicast group of namespace IDs given and taken back.
+const RTNLGRP_NSID: u32 = 28;
 
 /// Reports interfaces as the kernel attaches them to a bridge: a container's bridge port
 /// (with its peer in another namespace) appears as soon as Docker sets the container's
@@ -324,10 +327,19 @@ const SYNC_ATTEMPTS: usize = 3;
 /// The host's interfaces, kept as the kernel has them from its reports of their changes
 /// (`RTNLGRP_LINK`), read without waiting, rather than listed on every update. They are
 /// listed again (a dump) at first, when reports were lost (`ENOBUFS`), and when asked to.
+///
+/// Also listed again when a report doesn't tell the table enough: about another interface
+/// it changed, as a namespace ID a port's peer was in being taken back (`RTNLGRP_NSID`),
+/// or when two ports of a bridge end up with their peers in one namespace, which Docker
+/// never makes. Nothing is reported about a port whose peer's namespace goes away (the
+/// kernel takes the ID back before it removes the peer), so its ID could otherwise be
+/// given to a new container's namespace while the table still has it on the old port.
 pub struct LinkTable<R = Socket> {
     changes: R,
     buffer: Vec<u8>,
     links: BTreeMap<u32, Link>,
+    /// Bridges and namespaces of the ports' peers, kept to look for two the same.
+    peers: HashSet<(u32, i32)>,
     /// The table is what the kernel has, but for the reports not read yet.
     synced: bool,
 }
@@ -352,6 +364,7 @@ impl LinkTable {
         let mut changes = Socket::new(NETLINK_ROUTE)?;
         changes.bind_auto()?;
         changes.add_membership(RTNLGRP_LINK)?;
+        changes.add_membership(RTNLGRP_NSID)?;
         changes.set_non_blocking(true)?;
         Ok(Self::new(changes))
     }
@@ -363,6 +376,7 @@ impl<R: Reports> LinkTable<R> {
             changes,
             buffer: Vec::with_capacity(1 << 16),
             links: BTreeMap::new(),
+            peers: HashSet::new(),
             synced: false,
         }
     }
@@ -386,8 +400,16 @@ impl<R: Reports> LinkTable<R> {
     ) -> io::Result<()> {
         if self.synced {
             match self.read_changes(true) {
-                Ok(()) if self.synced => return Ok(()),
-                Ok(()) => {
+                Ok(changed) if self.synced => {
+                    if !changed || !self.ports_share_a_peer() {
+                        return Ok(());
+                    }
+                    debug!(
+                        "two ports of a bridge have their peer in one namespace; listing the interfaces"
+                    );
+                    self.synced = false;
+                }
+                Ok(_) => {
                     debug!("a report tells too little about an interface it changed; listing them");
                 }
                 Err(error) if is_overrun(&error) => {
@@ -413,17 +435,29 @@ impl<R: Reports> LinkTable<R> {
         // again next time. Reports lost meanwhile change nothing about that.
         match self.read_changes(true) {
             Err(error) if is_overrun(&error) => Ok(()),
-            result => result,
+            result => result.map(|_| ()),
         }
     }
 
+    /// Whether two ports of one bridge have their peers in the same namespace.
+    fn ports_share_a_peer(&mut self) -> bool {
+        self.peers.clear();
+        self.links.values().any(|link| {
+            link.master
+                .zip(link.peer_namespace)
+                .is_some_and(|peer| !self.peers.insert(peer))
+        })
+    }
+
     /// Read the reports that came in, and take them in if `apply`. Lost reports are an
-    /// error (`ENOBUFS`) when they are to be taken in.
-    fn read_changes(&mut self, apply: bool) -> io::Result<()> {
+    /// error (`ENOBUFS`) when they are to be taken in. Returns whether any came in.
+    fn read_changes(&mut self, apply: bool) -> io::Result<bool> {
+        let mut changed = false;
         loop {
             self.buffer.clear();
             match self.changes.read(&mut self.buffer, false) {
                 Ok(()) => {
+                    changed = true;
                     if apply {
                         for message in messages(&self.buffer) {
                             if apply_change(&mut self.links, message.message_type, message.body) {
@@ -432,7 +466,7 @@ impl<R: Reports> LinkTable<R> {
                         }
                     }
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(changed),
                 Err(error) if !apply && is_overrun(&error) => {}
                 Err(error) => return Err(error),
             }
@@ -454,6 +488,12 @@ impl<R: Reports> LinkTable<R> {
 /// Take a report of an interface change into `links`. Returns whether the report tells too
 /// little about another interface it changed, and the interfaces must be listed again.
 fn apply_change(links: &mut BTreeMap<u32, Link>, message_type: u16, body: &[u8]) -> bool {
+    // A namespace ID taken back, as its namespace goes: a port whose peer was there may be
+    // gone, or its peer moved, without a report about it.
+    if message_type == RTM_DELNSID {
+        return parse_namespace_id(body)
+            .is_some_and(|id| links.values().any(|link| link.peer_namespace == Some(id)));
+    }
     // Only reports of the interfaces themselves: bridge ports are also reported in the
     // bridge family, which tells nothing about their peer, and reports a port "deleted"
     // when it only leaves its bridge.
@@ -1504,6 +1544,87 @@ mod tests {
         );
     }
 
+    /// A report of `kind` with `body`, as the kernel sends it.
+    fn report(kind: u16, body: &[u8]) -> Vec<u8> {
+        let mut message = Vec::new();
+        let length = u32::try_from(NLMSG_HDRLEN + body.len()).expect("length");
+        message.extend(length.to_ne_bytes());
+        message.extend(kind.to_ne_bytes());
+        message.extend([0; 10]);
+        message.extend(body);
+        message
+    }
+
+    /// A listing of port 10 on bridge 3, its peer in namespace 2.
+    fn one_port(
+        listed: &std::cell::Cell<usize>,
+    ) -> impl FnMut(&mut BTreeMap<u32, Link>) -> io::Result<()> {
+        move |links| {
+            listed.set(listed.get() + 1);
+            links.clear();
+            links.insert(
+                10,
+                Link {
+                    index: 10,
+                    master: Some(3),
+                    peer_namespace: Some(2),
+                    peer_index: Some(4),
+                    veth: true,
+                    ..Link::default()
+                },
+            );
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn lists_again_when_a_namespace_id_of_a_ports_peer_is_taken_back() {
+        let reports = Scripted::default();
+        let mut table = LinkTable::new(reports.clone());
+        let listed = std::cell::Cell::new(0);
+        table.refresh(one_port(&listed)).expect("refresh");
+        let taken_back = |id: i32| {
+            let mut body = vec![0_u8; RTGENMSG_LEN];
+            body.extend(attribute(NETNSA_NSID, &id.to_ne_bytes()));
+            report(RTM_DELNSID, &body)
+        };
+        // Of a namespace no port's peer is in: nothing to list.
+        reports.push(taken_back(5));
+        table.refresh(one_port(&listed)).expect("refresh");
+        assert_eq!(listed.get(), 1);
+        // Of the port's peer's.
+        reports.push(taken_back(2));
+        table.refresh(one_port(&listed)).expect("refresh");
+        assert_eq!(listed.get(), 2);
+        assert!(table.synced);
+    }
+
+    #[test]
+    fn lists_again_when_two_ports_of_a_bridge_have_their_peer_in_one_namespace() {
+        let reports = Scripted::default();
+        let mut table = LinkTable::new(reports.clone());
+        let listed = std::cell::Cell::new(0);
+        table.refresh(one_port(&listed)).expect("refresh");
+        let port = |index: u32, master: u32| {
+            let mut body = vec![0_u8; IFINFOMSG_LEN];
+            body.splice(4..8, index.to_ne_bytes());
+            body.extend(attribute(IFLA_IFNAME, format!("if{index}\0").as_bytes()));
+            body.extend(attribute(IFLA_MASTER, &master.to_ne_bytes()));
+            body.extend(attribute(IFLA_LINK_NETNSID, &2_i32.to_ne_bytes()));
+            report(RTM_NEWLINK, &body)
+        };
+        // On another bridge: a container on two networks.
+        reports.push(port(11, 4));
+        table.refresh(one_port(&listed)).expect("refresh");
+        assert_eq!(listed.get(), 1);
+        assert_eq!(indexes(&table), [10, 11]);
+        // On the same bridge: the table is out of step with the kernel.
+        reports.push(port(12, 3));
+        table.refresh(one_port(&listed)).expect("refresh");
+        assert_eq!(listed.get(), 2);
+        assert_eq!(indexes(&table), [10]);
+    }
+
     #[test]
     fn lists_again_while_changes_come_in_during_the_listing() {
         let reports = Scripted::default();
@@ -1648,6 +1769,14 @@ mod tests {
             check("peer away again");
             ip(&format!("netns del {a}"));
             check("its namespace gone");
+            // Its ID may go to the next namespace at once.
+            let c = namespace("c");
+            names.0.push(c.clone());
+            ip(&format!("netns add {c}"));
+            ip("link add vx type veth peer name vy");
+            ip("link set vx master br0");
+            ip(&format!("link set vy netns {c}"));
+            check("a new namespace and pair");
             // Made the other way round: the end that stays here is registered first.
             ip("link add vd type veth peer name vc");
             ip(&format!("link set vd netns {b}"));
