@@ -99,11 +99,11 @@
 </tr>
 <tr>
 <td><code dir="auto">/etc/resolv.conf</code>, <code dir="auto">/run/systemd/resolve/resolv.conf</code></td>
-<td>Read on every rule update, for the host’s DNS servers</td>
+<td>For the host’s DNS servers: read again when one of them changes, which updates the rules at once. Their directories are watched (inotify), and for a symbolic link those of each link on the way and of the file it points to. If a directory can’t be watched, they are read on every rule update instead</td>
 </tr>
 <tr>
 <td><code dir="auto">/etc/docker/daemon.json</code></td>
-<td>Read on every rule update, for Docker’s daemon-wide <code dir="auto">dns</code> servers</td>
+<td>For Docker’s daemon-wide <code dir="auto">dns</code> servers: watched and read again like the files above</td>
 </tr>
 </tbody>
 </table>
