@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, select, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, select, unbounded};
 use pico_args::Arguments;
 use thiserror::Error;
 use tracing::{debug, error, info, trace, warn};
@@ -75,7 +75,7 @@ const NFLOG_GROUP: u16 = 4242;
 const DNS_QUEUE: u16 = 4242;
 /// NFQUEUE number packets of not yet known containers are held in.
 const SOURCE_QUEUE: u16 = 4243;
-/// File in the state directory the rules of every update are saved to.
+/// File in the state directory the rules of the last update are saved to (see `Saver`).
 const SAVED_RULES: &str = "rules.batch";
 /// Where earlier versions saved their rules, as an nft script.
 const LEGACY_SAVED_RULES: &str = "rules.nft";
@@ -469,10 +469,17 @@ struct Applier {
     ports: rtnetlink::PortFinder,
 }
 
+/// How long a save waits for the next update (see `Saver`).
+const SAVE_SETTLE: Duration = Duration::from_secs(1);
+/// How long a save waits for updates to settle at most.
+const SAVE_DELAY: Duration = Duration::from_secs(5);
+
 /// Saves the rules of updates for the next start (see `NftablesFirewall::save`), in a
 /// thread of its own: writing all rules takes a while, and the main loop may have the next
-/// update to apply already. Of updates that come faster than that, the latest is saved.
-/// Dropping it waits for the last one to be saved.
+/// update to apply already. Updates come in bursts (a container that restarts makes
+/// several), and each save writes all rules: a save waits until updates settle
+/// (`SAVE_SETTLE`, at most `SAVE_DELAY` after the first one it waits for), and the latest
+/// is saved with `save`. Dropping it saves the last one right away, and waits for that.
 struct Saver {
     plans: Option<Sender<Arc<Plan>>>,
     thread: Option<thread::JoinHandle<()>>,
@@ -481,14 +488,30 @@ struct Saver {
 }
 
 impl Saver {
-    fn spawn(firewall: Arc<NftablesFirewall>) -> Self {
+    fn spawn(
+        settle: Duration,
+        delay: Duration,
+        mut save: impl FnMut(&Plan) -> Result<(), FirewallError> + Send + 'static,
+    ) -> Self {
         let (plans, received) = unbounded::<Arc<Plan>>();
         let failed = Arc::new(AtomicBool::new(false));
         let failing = Arc::clone(&failed);
         let thread = thread::spawn(move || {
-            while let Ok(plan) = received.recv() {
-                let plan = received.try_iter().last().unwrap_or(plan);
-                let result = firewall.save(&plan);
+            while let Ok(mut plan) = received.recv() {
+                let latest = Instant::now() + delay;
+                loop {
+                    let left = latest.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        plan = received.try_iter().last().unwrap_or(plan);
+                        break;
+                    }
+                    match received.recv_timeout(settle.min(left)) {
+                        Ok(newer) => plan = newer,
+                        // Settled, or stopping: save now.
+                        Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                let result = save(&plan);
                 failing.store(result.is_err(), Ordering::Relaxed);
                 if let Err(error) = result {
                     warn!(%error, "can't save the rules; the next start begins without them");
@@ -1058,7 +1081,10 @@ fn run(config: &Config) -> Result<(), MainError> {
         port_problems: HashSet::new(),
         missing_ports_reported: HashSet::new(),
         failures: 0,
-        saver: Saver::spawn(Arc::clone(&firewall)),
+        saver: {
+            let firewall = Arc::clone(&firewall);
+            Saver::spawn(SAVE_SETTLE, SAVE_DELAY, move |plan| firewall.save(plan))
+        },
         ports: rtnetlink::PortFinder::open().map_err(MainError::SourceHold)?,
     };
 
@@ -1360,6 +1386,70 @@ mod tests {
     }
 
     use super::*;
+
+    /// A plan told apart from others by `tag`.
+    fn plan(tag: u32) -> Arc<Plan> {
+        let mut plan = Plan::default();
+        plan.unresolved_hosts.push(tag.to_string());
+        Arc::new(plan)
+    }
+
+    fn tag(plan: &Plan) -> u32 {
+        plan.unresolved_hosts[0].parse().expect("tag")
+    }
+
+    /// A saver that records the tags of the plans it saves.
+    fn recording(settle: Duration, delay: Duration) -> (Saver, Arc<Mutex<Vec<u32>>>) {
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&saved);
+        let saver = Saver::spawn(settle, delay, move |plan| {
+            recorded.lock().expect("lock").push(tag(plan));
+            Ok(())
+        });
+        (saver, saved)
+    }
+
+    /// Wait until `count` plans are saved, for 5 seconds at most.
+    fn wait_saved(saved: &Mutex<Vec<u32>>, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while saved.lock().expect("lock").len() < count && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn saves_the_last_of_updates_that_come_together() {
+        let (saver, saved) = recording(Duration::from_millis(300), Duration::from_secs(60));
+        for tag in 1..=3 {
+            saver.save(plan(tag));
+        }
+        wait_saved(&saved, 1);
+        assert_eq!(*saved.lock().expect("lock"), [3]);
+        // Once they settled, the next update is saved again.
+        saver.save(plan(4));
+        wait_saved(&saved, 2);
+        assert_eq!(*saved.lock().expect("lock"), [3, 4]);
+    }
+
+    #[test]
+    fn stopping_saves_the_last_update_right_away() {
+        // Without saving right away, dropping would wait a minute.
+        let (saver, saved) = recording(Duration::from_secs(60), Duration::from_secs(60));
+        saver.save(plan(1));
+        saver.save(plan(2));
+        drop(saver);
+        assert_eq!(*saved.lock().expect("lock"), [2]);
+    }
+
+    #[test]
+    fn saves_updates_that_keep_coming_at_least_every_so_often() {
+        // Updates never settle for a minute: the save comes after the longest delay.
+        let (saver, saved) = recording(Duration::from_secs(60), Duration::from_millis(100));
+        saver.save(plan(1));
+        wait_saved(&saved, 1);
+        assert_eq!(*saved.lock().expect("lock"), [1]);
+        drop(saver);
+    }
 
     #[test]
     fn retries_failed_updates_less_and_less_often() {

@@ -12,7 +12,7 @@ sidebar:
 | `/usr/bin/portcullis` | The binary, from the packages (`/usr/local/bin/portcullis` when installed by hand) |
 | `/etc/portcullis/config.toml` | The config file, see [Configuration](/reference/configuration/) |
 | `portcullis.service` | The systemd unit, see [The systemd unit](/guides/service/#the-systemd-unit) |
-| `/var/lib/portcullis/rules.batch` | The rules of the last update, as the netlink batch that puts them in place, put back at the next start (`state-dir`). Earlier versions saved them as `rules.nft`, an nft script, which Portcullis removes when it starts |
+| `/var/lib/portcullis/rules.batch` | The rules of the last update, as the netlink batch that puts them in place, put back at the next start (`state-dir`). Saved once a burst of updates ends, see [Boot order](/guides/service/#boot-order). Earlier versions saved them as `rules.nft`, an nft script, which Portcullis removes when it starts |
 | `/var/lib/portcullis/owners` | Which container each container address belonged to at the last update, to tell at the next start which addresses changed hands meanwhile (`state-dir`) |
 | `/run/portcullis.sock` | The events socket, when `events-socket` is set (it is in the packaged config) |
 | `/var/run/docker.sock` | Docker's API, read (`docker-socket`) |
