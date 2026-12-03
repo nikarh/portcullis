@@ -22,15 +22,17 @@ The sandboxing limits mistakes more than attackers: Portcullis runs as root and 
 
 ## Boot order
 
-Docker starts containers with a restart policy as soon as it starts, and the kernel forgets every firewall rule at a reboot. If those containers started before Portcullis had put rules in place, they would be unrestricted until it did. So Portcullis saves its rules (in `state-dir`) after each update, and when it starts, before anything else:
+Docker starts containers with a restart policy as soon as it starts, and the kernel forgets every firewall rule at a reboot. If those containers started before Portcullis had put rules in place, they would be unrestricted until it did. So Portcullis saves the rules of its networks (in `state-dir`), and when it starts, before anything else:
 
-1. It puts the last saved rules back in place.
+1. It puts the saved rules back in place.
 2. It reports itself ready to systemd, which only then starts Docker.
 3. It waits for Docker to answer, however long that takes, then puts the rules for what is running now in place.
 
-Updates come in bursts (a container that restarts makes several), and each save writes all rules, so a save waits for the burst to end: a second after its last update, at most 5 seconds after its first. Stopping saves right away. A crash in between leaves the rules from before the burst saved; the next start puts those back, and its first update replaces them like any other.
+Between 1 and 3, containers on enforced networks are held back rather than let through. The saved rules have no container's: containers come back with new bridge ports and MACs, often with other addresses, and the rules of the last run wouldn't fit them. Their first packets are held until Portcullis has their rules, and then go out, or are denied, as their labels say. Connections are delayed by a moment at boot, not lost. Containers on networks that aren't enforced aren't affected.
 
-Between 1 and 3, containers on enforced networks are held back rather than let through. They come back with new bridge ports, which the restored rules don't know, so their first packets are held until Portcullis has their rules, and then go out, or are denied, as their labels say. Connections are delayed by a moment at boot, not lost. Containers on networks that aren't enforced aren't affected.
+Only a change of networks or options changes the saved rules, so containers that start and stop write nothing. A save waits for a burst of updates to end, a second after its last one and at most 5 seconds after its first; stopping saves right away. A crash in between leaves the rules from before the burst saved; the next start puts those back, and its first update replaces them like any other.
+
+The saved rules are only put back when Portcullis's tables aren't in place. When something else removed them while containers kept running, their packets are held too, from Portcullis's start until its first update, usually a fraction of a second.
 
 If Portcullis can't start at all, containers on enforced networks stay cut off: their packets are held for a Portcullis that isn't there, rather than sent without their rules. `portcullis cleanup` removes the rules and the saved ones, if you need them gone.
 
@@ -71,7 +73,7 @@ By default (`on-exit = "keep"`), the firewall rules stay in place when Portculli
 - New connections through [`host:` rules](/policy/hostnames/#names-connections-ask-for) can't get past their handshake: Portcullis checks their names. Connections whose check ended keep going; those it was still checking, plain HTTP connections included (every request of theirs is checked), are denied when it is back.
 - On networks in monitor mode, the first packets of new containers are let through.
 
-When Portcullis starts again, it puts its saved rules back, and its first update replaces them in one step.
+When Portcullis starts again, its first update changes the rules it left in place in one step.
 
 With `on-exit = "remove"`, Portcullis removes its rules, and the saved ones, when it stops cleanly. Containers are then unrestricted while it isn't running, including at the next boot until it starts. After a crash the rules stay, as with `keep`.
 

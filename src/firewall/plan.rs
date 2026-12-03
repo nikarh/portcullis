@@ -386,6 +386,16 @@ impl Plan {
                 .all(|(set, other)| set.same_addresses(other))
     }
 
+    /// The plan without any container: its networks only. Its rules hold every container's
+    /// packets until rules with the containers are in place.
+    #[must_use]
+    pub fn without_containers(&self) -> Self {
+        Self {
+            bridges: self.bridges.clone(),
+            ..Self::default()
+        }
+    }
+
     /// Rules for traffic of `source` leaving its network (routed traffic), in evaluation
     /// order. They end with an implicit deny.
     #[must_use]
