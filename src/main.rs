@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, select, unbounded};
+use crossbeam_channel::{Receiver, Sender, select, unbounded};
 use pico_args::Arguments;
 use thiserror::Error;
 use tracing::{debug, error, info, trace, warn};
@@ -285,17 +285,6 @@ Documentation: https://portcullis.arhipov.net/
     let _ = std::io::stdout().write_all(usage.as_bytes());
 }
 
-fn stop_requested(stop_rx: &Receiver<()>) -> bool {
-    stop_rx.try_recv().is_ok()
-}
-
-fn sleep_or_stop(stop_rx: &Receiver<()>, duration: Duration) -> bool {
-    match stop_rx.recv_timeout(duration) {
-        Ok(()) | Err(RecvTimeoutError::Disconnected) => true,
-        Err(RecvTimeoutError::Timeout) => false,
-    }
-}
-
 /// Read Docker's events from `since` on (when the state was read), and send them on
 /// `event_tx`, with what Docker's API says about them (see `Fetched`). After the stream
 /// fails, events may have been missed: once it is back, `Reconnected` says the state has to
@@ -305,7 +294,7 @@ fn spawn_docker_event_worker(
     since: Option<i64>,
     managed_networks: SharedNetworks,
     event_tx: Sender<DockerWorkerEvent>,
-    stop_rx: Receiver<()>,
+    stop: docker::events::Stop,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut since = since;
@@ -313,15 +302,13 @@ fn spawn_docker_event_worker(
         let mut api = DockerApiConnection::new(&docker_socket);
         loop {
             let mut event_client = loop {
-                if stop_requested(&stop_rx) {
-                    return;
-                }
-                match DockerEventClient::connect(&docker_socket, since) {
+                match DockerEventClient::connect(&docker_socket, since, &stop) {
                     Ok(client) => break client,
+                    Err(_) if stop.stopped() => return,
                     Err(error) => {
                         error!(%error, "docker event stream connect failed; retrying");
                         (since, missed) = (None, true);
-                        if sleep_or_stop(&stop_rx, Duration::from_secs(1)) {
+                        if stop.sleep(Duration::from_secs(1)) {
                             return;
                         }
                     }
@@ -331,9 +318,6 @@ fn spawn_docker_event_worker(
                 return;
             }
             loop {
-                if stop_requested(&stop_rx) {
-                    return;
-                }
                 match event_client.next_event() {
                     Ok(Some(event)) => {
                         let fetched = api.fetch(&event, &managed_networks);
@@ -345,10 +329,11 @@ fn spawn_docker_event_worker(
                         }
                     }
                     Ok(None) => {}
+                    Err(_) if stop.stopped() => return,
                     Err(error) => {
                         error!(%error, "docker event stream failed");
                         (since, missed) = (None, true);
-                        if sleep_or_stop(&stop_rx, Duration::from_secs(1)) {
+                        if stop.sleep(Duration::from_secs(1)) {
                             return;
                         }
                         break;
@@ -1096,7 +1081,7 @@ fn run(config: &Config) -> Result<(), MainError> {
     applier.apply(&mut runtime_state)?;
 
     let (docker_tx, docker_rx) = unbounded::<DockerWorkerEvent>();
-    let (docker_stop_tx, docker_stop_rx) = unbounded::<()>();
+    let docker_stop = docker::events::Stop::default();
 
     // Events from when the state was read on: a container started while the rules were
     // being applied isn't missed.
@@ -1107,7 +1092,7 @@ fn run(config: &Config) -> Result<(), MainError> {
         since,
         managed_networks.clone(),
         docker_tx,
-        docker_stop_rx,
+        docker_stop.clone(),
     );
 
     let outcome = loop {
@@ -1190,7 +1175,7 @@ fn run(config: &Config) -> Result<(), MainError> {
         }
     };
 
-    let _ = docker_stop_tx.send(());
+    docker_stop.stop();
     let _ = docker_thread.join();
     // The last update is saved before the rules may be removed, and the saved ones with them.
     drop(applier);

@@ -1,6 +1,8 @@
 use std::fmt::Write as FmtWrite;
 use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use indexmap::IndexMap;
@@ -69,20 +71,25 @@ impl DockerEvent {
 #[derive(Debug)]
 pub struct DockerEventClient {
     reader: BufReader<UnixStream>,
-    /// The part of a line read so far: a read can time out in the middle of one.
+    /// The line being read, kept for the next one.
     line: Vec<u8>,
 }
 
 impl DockerEventClient {
     /// Subscribe to events from `since` (Unix time, in seconds) on, or from now on.
-    /// Docker replays the events since then that it still remembers.
-    pub fn connect(socket: &str, since: Option<i64>) -> Result<Self, DockerError> {
+    /// Docker replays the events since then that it still remembers. Reading waits for the
+    /// next event for as long as it takes; `stop` ends it, and fails a connect it comes
+    /// before.
+    pub fn connect(socket: &str, since: Option<i64>, stop: &Stop) -> Result<Self, DockerError> {
         let socket_path = normalize_socket_path(socket);
         let since = match since {
             Some(since) => since,
             None => current_unix_epoch_seconds()?,
         };
-        let reader = connect_subscribed_reader(&socket_path, since)?;
+        let stream = UnixStream::connect(&socket_path)
+            .map_err(|error| DockerError::ServiceState(error.to_string()))?;
+        stop.watch(&stream)?;
+        let reader = subscribe(stream, since)?;
         Ok(Self {
             reader,
             line: Vec::new(),
@@ -90,37 +97,77 @@ impl DockerEventClient {
     }
 
     pub fn next_event(&mut self) -> Result<Option<DockerEvent>, DockerError> {
+        self.line.clear();
         match self.reader.read_until(b'\n', &mut self.line) {
             Ok(0) => Err(DockerError::ServiceState(
                 "docker event stream closed".to_string(),
             )),
-            Ok(_) => {
-                let line = std::mem::take(&mut self.line);
-                parse_event_line(&String::from_utf8_lossy(&line))
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                Ok(None)
-            }
+            Ok(_) => parse_event_line(&String::from_utf8_lossy(&self.line)),
             Err(error) => Err(DockerError::ServiceState(error.to_string())),
         }
     }
 }
 
-fn connect_subscribed_reader(
-    socket_path: &str,
-    since: i64,
-) -> Result<BufReader<UnixStream>, DockerError> {
-    let mut stream = UnixStream::connect(socket_path)
-        .map_err(|error| DockerError::ServiceState(error.to_string()))?;
-    stream
-        .set_read_timeout(Some(Duration::from_millis(100)))
-        .map_err(|error| DockerError::ServiceState(error.to_string()))?;
+/// Stops the thread that reads Docker's events: wakes it from a read of the stream, or
+/// from waiting to connect again.
+#[derive(Debug, Clone, Default)]
+pub struct Stop(Arc<(Mutex<StopState>, Condvar)>);
 
+#[derive(Debug, Default)]
+struct StopState {
+    stopped: bool,
+    /// The stream being read, to shut down.
+    stream: Option<UnixStream>,
+}
+
+impl Stop {
+    pub fn stop(&self) {
+        let (state, woken) = &*self.0;
+        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.stopped = true;
+        if let Some(stream) = state.stream.take() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        woken.notify_all();
+    }
+
+    #[must_use]
+    pub fn stopped(&self) -> bool {
+        self.0
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .stopped
+    }
+
+    /// Wait for `duration`, or less when stopped. Returns whether it was.
+    #[must_use]
+    pub fn sleep(&self, duration: Duration) -> bool {
+        let (state, woken) = &*self.0;
+        let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        woken
+            .wait_timeout_while(state, duration, |state| !state.stopped)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+            .stopped
+    }
+
+    /// Shut `stream` down when stopped: now, if that already happened.
+    fn watch(&self, stream: &UnixStream) -> Result<(), DockerError> {
+        let mut state = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.stopped {
+            return Err(DockerError::ServiceState("stopped".to_string()));
+        }
+        state.stream = Some(
+            stream
+                .try_clone()
+                .map_err(|error| DockerError::ServiceState(error.to_string()))?,
+        );
+        Ok(())
+    }
+}
+
+fn subscribe(mut stream: UnixStream, since: i64) -> Result<BufReader<UnixStream>, DockerError> {
     let path = build_events_path(since)?;
     let request =
         format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n");
@@ -330,11 +377,32 @@ mod tests {
     }
 
     #[test]
-    fn keeps_a_line_that_arrives_in_parts() {
+    fn stop_ends_a_read_waiting_for_an_event() {
+        let (stream, _docker) = UnixStream::pair().expect("pair");
+        let stop = Stop::default();
+        stop.watch(&stream).expect("watch");
+        let mut client = DockerEventClient {
+            reader: BufReader::new(stream),
+            line: Vec::new(),
+        };
+        let reading = std::thread::spawn(move || client.next_event());
+        stop.stop();
+        assert!(reading.join().expect("join").is_err());
+        assert!(stop.stopped());
+    }
+
+    #[test]
+    fn stop_before_connecting_fails_the_connect() {
+        let (stream, _docker) = UnixStream::pair().expect("pair");
+        let stop = Stop::default();
+        stop.stop();
+        assert!(stop.watch(&stream).is_err());
+        assert!(stop.sleep(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn reads_a_line_that_arrives_in_parts() {
         let (stream, mut docker) = UnixStream::pair().expect("pair");
-        stream
-            .set_read_timeout(Some(Duration::from_millis(10)))
-            .expect("timeout");
         let mut client = DockerEventClient {
             reader: BufReader::new(stream),
             line: Vec::new(),
@@ -342,9 +410,13 @@ mod tests {
         let line = "{\"Type\":\"container\",\"Action\":\"start\",\"Actor\":{\"ID\":\"abc\"}}\n";
         let (first, rest) = line.split_at(20);
         docker.write_all(first.as_bytes()).expect("write");
-        assert!(matches!(client.next_event(), Ok(None)));
-        docker.write_all(rest.as_bytes()).expect("write");
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            docker.write_all(rest.as_bytes()).expect("write");
+            docker
+        });
         let event = client.next_event().expect("event");
         assert_eq!(event.map(|event| event.id), Some("abc".to_string()));
+        drop(writer.join());
     }
 }
