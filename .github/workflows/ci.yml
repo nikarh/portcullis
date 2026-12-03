@@ -77,3 +77,10 @@ jobs:
           path: ~/.cache/portcullis-e2e/debian-13-genericcloud-amd64.qcow2
           key: debian-13-genericcloud-amd64
       - run: e2e/run.sh
+      - name: Keep Portcullis's logs of failed checks
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-logs
+          path: target/e2e-logs
+          if-no-files-found: ignore

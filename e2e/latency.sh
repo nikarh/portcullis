@@ -17,7 +17,7 @@
 #   started   Docker's StartedAt (it comes before the port: Docker sets up the network after)
 #   sent      when the first packet was sent (by the container's own clock)
 #   found     when Portcullis found the container behind its port
-#   applied   when the update that made it managed was in place
+#   applied   when the kernel took the update that made it managed
 #   answered  when the answer to the first packet arrived
 #   held      the first packet's round trip: how long it was held, plus the trip itself
 # and the median and worst of each, and the number of rule updates.
@@ -173,6 +173,12 @@ for line in open(f"{work}/events.log"):
     if event.get("event") == "container" and event.get("action") == "managed":
         managed.append((parse(event["time"]), event["address"]))
 
+# Durations as logged, in milliseconds.
+units = {"ns": 1e-6, "µs": 1e-3, "us": 1e-3, "ms": 1.0, "s": 1e3}
+def millis(text):
+    match = re.fullmatch(r"([0-9.]+)(ns|µs|us|ms|s)", text or "")
+    return float(match.group(1)) * units[match.group(2)] if match else None
+
 rows = {"send": [], "quiet": []}
 for line in open(f"{work}/rounds"):
     kind, name, started, address, *probe = line.split()
@@ -182,12 +188,15 @@ for line in open(f"{work}/rounds"):
     # StartedAt.
     port = up.get(index) if index is not None else min((t for t in up.values() if started - 0.2 < t < started + 3), default=None)
     origin = port if port is not None else started
-    # The update that reported it managed: the first "firewall rules applied" at or after
-    # the event (whose time has milliseconds only).
+    # The update that reported it managed: the last one put in place before the event
+    # (whose time has milliseconds only, cut off), at the moment the kernel took it (its
+    # timings say how long before they were logged).
     event = next((t for t, a in managed if a == address and t > started - 1), None)
     applied = None
     if event is not None:
-        applied = next((t for t, f in logs if f.get("message") == "firewall rules applied" and t >= event - 0.001), None)
+        applied = next((t - (millis(f.get("total")) - (millis(f.get("sent")) or millis(f.get("total")))) / 1000
+                        for t, f in reversed(logs)
+                        if f.get("message") == "nftables update timings" and t < event + 0.001), None)
     sent = answered = None
     if kind == "send" and len(probe) == 2:
         sent, answered = float(probe[0]), float(probe[1]) or None
@@ -197,10 +206,6 @@ for line in open(f"{work}/rounds"):
                        "held": None if not (sent and answered) else (answered - sent) * 1000})
 
 # How long each update took to put in place, from planning it to the kernel's answer.
-units = {"ns": 1e-6, "µs": 1e-3, "us": 1e-3, "ms": 1.0, "s": 1e3}
-def millis(text):
-    match = re.fullmatch(r"([0-9.]+)(ns|µs|us|ms|s)", text or "")
-    return float(match.group(1)) * units[match.group(2)] if match else None
 timings = sorted(m for m in (millis(f.get("total")) for _, f in logs if f.get("message") == "nftables update timings") if m is not None)
 if timings:
     quantile = lambda q: timings[min(len(timings) - 1, int(q * len(timings)))]

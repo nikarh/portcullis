@@ -16,17 +16,19 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::net::IpAddr;
-use std::os::unix::fs::DirEntryExt as _;
+use std::os::unix::fs::{DirEntryExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
+use nix::errno::Errno;
+use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify, InotifyEvent, WatchDescriptor};
 use serde::Deserialize;
 use tracing::debug;
 
 use crate::docker::raw::DockerHostConfig;
 use crate::model::{Container, Network, NetworkAttachment, NetworkId};
 use crate::monitor::{policy_from_labels, runtime_dns_servers};
-use crate::rtnetlink::RouteSocket;
+use crate::rtnetlink::{Link, PortFinder, RouteSocket};
 
 pub const DEFAULT_CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
@@ -66,12 +68,13 @@ pub struct Discovery {
     /// Strict checking, for addresses in other namespaces.
     addresses: RouteSocket,
     docker_root: PathBuf,
-    cgroup_root: PathBuf,
     /// Where the files of `portcullis.policy-file` labels are.
     policy_dir: PathBuf,
     /// The namespace of each container's cgroup, as found when looking for another
     /// container's, see `container_in`.
-    scopes: HashMap<String, KnownScope>,
+    known: HashMap<String, KnownScope>,
+    /// Docker's containers' cgroups.
+    scopes: CgroupScopes,
 }
 
 /// The namespace ID of the processes of a container's cgroup, found before, and which
@@ -92,9 +95,9 @@ impl Discovery {
             links: RouteSocket::open()?,
             addresses: RouteSocket::open_strict()?,
             docker_root,
-            cgroup_root,
+            scopes: CgroupScopes::new(cgroup_root),
             policy_dir,
-            scopes: HashMap::new(),
+            known: HashMap::new(),
         })
     }
 
@@ -105,18 +108,39 @@ impl Discovery {
         &mut self,
         port: u32,
         networks: &HashMap<NetworkId, Network>,
+        ports: &PortFinder,
     ) -> io::Result<Option<Container>> {
-        let Some(link) = self.links.link(port, None)? else {
-            return Ok(None);
+        // The port and its bridge as the kernel reported them (see `LinkTable`), or as it
+        // has them now, if they aren't known (yet) as a port with its peer elsewhere.
+        let (master, namespace, peer) = if let Some(&Link {
+            master: Some(master),
+            peer_namespace: Some(namespace),
+            peer_index: Some(peer),
+            ..
+        }) = ports.link(port)
+        {
+            (master, namespace, peer)
+        } else {
+            let Some(link) = self.links.link(port, None)? else {
+                return Ok(None);
+            };
+            let (Some(master), Some(namespace), Some(peer)) =
+                (link.master, link.peer_namespace, link.peer_index)
+            else {
+                debug!(port, "not a veth with its peer in another namespace");
+                return Ok(None);
+            };
+            (master, namespace, peer)
         };
-        let (Some(master), Some(namespace), Some(peer)) =
-            (link.master, link.peer_namespace, link.peer_index)
-        else {
-            debug!(port = %link.name, "not a veth with its peer in another namespace");
-            return Ok(None);
-        };
-        let Some(bridge) = self.links.link(master, None)? else {
-            return Ok(None);
+        let queried;
+        let bridge = if let Some(bridge) = ports.link(master) {
+            bridge
+        } else {
+            let Some(bridge) = self.links.link(master, None)? else {
+                return Ok(None);
+            };
+            queried = bridge;
+            &queried
         };
         let Some(network) = networks
             .values()
@@ -134,16 +158,21 @@ impl Discovery {
             .map(IpAddr::V4)
             .find(|address| network.subnet.contains(address))
         else {
-            debug!(port = %link.name, "the container's interface has no address on its network yet");
+            debug!(
+                port,
+                "the container's interface has no address on its network yet"
+            );
             return Ok(None);
         };
-        let Some((id, pid)) = self.container_in(namespace) else {
-            debug!(port = %link.name, "no container process in the port's namespace yet");
+        let Some((id, pid, host_config)) = self.container_in(namespace) else {
+            debug!(port, "no container process in the port's namespace yet");
             return Ok(None);
         };
-        let directory = self.docker_root.join("containers").join(&id);
-        let file: ContainerFile = read_json(&directory.join("config.v2.json"))?;
-        let host_config: DockerHostConfig = read_json(&directory.join("hostconfig.json"))?;
+        let host_config = host_config?;
+        let mut path = self.docker_root.join("containers");
+        path.push(&id);
+        path.push("config.v2.json");
+        let file: ContainerFile = read_json(&path)?;
         let aliases = file
             .network_settings
             .and_then(|settings| settings.networks)
@@ -175,15 +204,30 @@ impl Discovery {
         }))
     }
 
-    /// The container (ID, and one of its processes) whose network namespace has ID
-    /// `namespace` here. Containers that share another container's namespace
-    /// (`network_mode: container:...`) are skipped: the namespace is that one's.
-    fn container_in(&mut self, namespace: i32) -> Option<(String, u32)> {
+    /// The container (ID, one of its processes, and its `hostconfig.json`) whose network
+    /// namespace has ID `namespace` here. Containers that share another container's
+    /// namespace (`network_mode: container:...`) are skipped: the namespace is that one's.
+    fn container_in(
+        &mut self,
+        namespace: i32,
+    ) -> Option<(String, u32, io::Result<DockerHostConfig>)> {
         let links = &mut self.links;
         let docker_root = &self.docker_root;
+        self.scopes.refresh();
+        let mut unwatched = Vec::new();
+        self.scopes.list_unwatched(&mut unwatched);
+        let scopes: Vec<(&str, &Path, u64)> = self
+            .scopes
+            .iter()
+            .chain(
+                unwatched
+                    .iter()
+                    .map(|(id, path, inode)| (id.as_str(), path.as_path(), *inode)),
+            )
+            .collect();
         find_in_scopes(
-            &docker_scopes(&self.cgroup_root),
-            &mut self.scopes,
+            &scopes,
+            &mut self.known,
             namespace,
             |scope| {
                 let pid = first_process(scope, 3)?;
@@ -195,15 +239,17 @@ impl Discovery {
                 Some((pid, found))
             },
             |id| {
-                read_json::<DockerHostConfig>(
-                    &docker_root
-                        .join("containers")
-                        .join(id)
-                        .join("hostconfig.json"),
-                )
-                .ok()
-                .and_then(|config| config.network_mode)
-                .is_some_and(|mode| mode.starts_with("container:"))
+                let mut path = docker_root.join("containers");
+                path.push(id);
+                path.push("hostconfig.json");
+                let config = read_json::<DockerHostConfig>(&path);
+                let shared = config.as_ref().is_ok_and(|config| {
+                    config
+                        .network_mode
+                        .as_deref()
+                        .is_some_and(|mode| mode.starts_with("container:"))
+                });
+                (!shared).then_some(config)
             },
         )
     }
@@ -211,28 +257,29 @@ impl Discovery {
 
 /// Of the containers' cgroups `scopes` (ID, directory, inode), the one whose processes
 /// (`process` tells one, and its namespace ID) are in `namespace`, and that doesn't share
-/// another container's namespace (`shared`).
+/// another container's namespace (`owner` tells what it read to tell, `None` for a
+/// container that shares it).
 ///
 /// Each cgroup is looked into once: `known` remembers the namespace of each, and a cgroup
 /// found to be in another namespace before is skipped while it stays the same cgroup (a
 /// container that starts again gets a new one). So only the cgroups of containers that
 /// started since the last search are looked into, not all of them, every time.
-fn find_in_scopes(
-    scopes: &[(String, PathBuf, u64)],
+fn find_in_scopes<T>(
+    scopes: &[(&str, &Path, u64)],
     known: &mut HashMap<String, KnownScope>,
     namespace: i32,
     mut process: impl FnMut(&Path) -> Option<(u32, i32)>,
-    mut shared: impl FnMut(&str) -> bool,
-) -> Option<(String, u32)> {
-    let present: HashSet<&str> = scopes.iter().map(|(id, _, _)| id.as_str()).collect();
+    mut owner: impl FnMut(&str) -> Option<T>,
+) -> Option<(String, u32, T)> {
+    let present: HashSet<&str> = scopes.iter().map(|(id, _, _)| *id).collect();
     known.retain(|id, _| present.contains(id.as_str()));
     let mut seen = HashSet::new();
-    for (id, scope, inode) in scopes {
-        if !seen.insert(id.as_str()) {
+    for &(id, scope, inode) in scopes {
+        if !seen.insert(id) {
             continue;
         }
         if let Some(scope) = known.get(id)
-            && scope.inode == *inode
+            && scope.inode == inode
             && scope.namespace != namespace
         {
             continue;
@@ -242,45 +289,180 @@ fn find_in_scopes(
             continue;
         };
         known.insert(
-            id.clone(),
+            id.to_string(),
             KnownScope {
-                inode: *inode,
+                inode,
                 namespace: found,
             },
         );
-        if found == namespace && !shared(id) {
-            return Some((id.clone(), pid));
+        if found == namespace
+            && let Some(owner) = owner(id)
+        {
+            return Some((id.to_string(), pid, owner));
         }
     }
     None
 }
 
-/// Docker's containers' cgroups: `system.slice/docker-<id>.scope` with the systemd cgroup
-/// driver, `docker/<id>` with cgroupfs. With the inode of each cgroup's directory.
-fn docker_scopes(cgroup_root: &Path) -> Vec<(String, PathBuf, u64)> {
-    let mut scopes = Vec::new();
-    for (directory, prefix, suffix) in [
-        (cgroup_root.join("system.slice"), "docker-", ".scope"),
-        (cgroup_root.join("docker"), "", ""),
-    ] {
-        let Ok(entries) = fs::read_dir(&directory) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(id) = name
-                .to_str()
-                .and_then(|name| name.strip_prefix(prefix))
-                .and_then(|name| name.strip_suffix(suffix))
-            else {
-                continue;
+/// The parents of Docker's containers' cgroups, and the prefix and suffix of a container's
+/// cgroup in each: `system.slice/docker-<id>.scope` with the systemd cgroup driver,
+/// `docker/<id>` with cgroupfs.
+const PARENTS: [(&str, &str, &str); 2] =
+    [("system.slice", "docker-", ".scope"), ("docker", "", "")];
+
+/// The container ID of a cgroup named `name` in the parent `parent` (see [`PARENTS`]).
+fn scope_id(parent: usize, name: &str) -> Option<&str> {
+    let (_, prefix, suffix) = PARENTS.get(parent)?;
+    let id = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    is_container_id(id).then_some(id)
+}
+
+/// List the containers' cgroups in parent `parent` (see [`PARENTS`]) under `cgroup_root`,
+/// with the inode of each cgroup's directory, into `out`.
+fn list_scopes(cgroup_root: &Path, parent: usize, out: &mut Vec<(String, PathBuf, u64)>) {
+    let Some((directory, _, _)) = PARENTS.get(parent) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(cgroup_root.join(directory)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if let Some(id) = name.to_str().and_then(|name| scope_id(parent, name)) {
+            out.push((id.to_string(), entry.path(), entry.ino()));
+        }
+    }
+}
+
+/// Docker's containers' cgroups, kept from the kernel's reports of directories created and
+/// removed in their parents (inotify), rather than listed every time a container is looked
+/// for: listing them takes the cgroup lock, which a container starting holds a lot, and
+/// takes longer the more containers there are. They are listed again at first, and when
+/// reports were lost. A parent that isn't watched (it didn't exist, or inotify isn't
+/// there) is listed every time.
+struct CgroupScopes {
+    root: PathBuf,
+    watch: Option<Inotify>,
+    /// The parents watched, by index into [`PARENTS`].
+    watched: Vec<(WatchDescriptor, usize)>,
+    /// The cgroups in watched parents, by container ID: directory and inode.
+    scopes: HashMap<String, (PathBuf, u64)>,
+    /// `scopes` holds what the parents hold, but for the reports not read yet.
+    synced: bool,
+}
+
+impl CgroupScopes {
+    fn new(root: PathBuf) -> Self {
+        let watch = Inotify::init(InitFlags::IN_NONBLOCK | InitFlags::IN_CLOEXEC).ok();
+        let mut watched = Vec::new();
+        if let Some(watch) = &watch {
+            for (index, (parent, _, _)) in PARENTS.iter().enumerate() {
+                let flags = AddWatchFlags::IN_CREATE
+                    | AddWatchFlags::IN_DELETE
+                    | AddWatchFlags::IN_MOVED_FROM
+                    | AddWatchFlags::IN_MOVED_TO
+                    | AddWatchFlags::IN_ONLYDIR;
+                if let Ok(descriptor) = watch.add_watch(&root.join(parent), flags) {
+                    watched.push((descriptor, index));
+                }
+            }
+        }
+        Self {
+            root,
+            watch,
+            watched,
+            scopes: HashMap::new(),
+            synced: false,
+        }
+    }
+
+    /// Take in the reports of cgroups created and removed since the last time, or list the
+    /// watched parents if reports were lost.
+    fn refresh(&mut self) {
+        while let Some(watch) = &self.watch {
+            let events = match watch.read_events() {
+                Ok(events) => events,
+                Err(Errno::EAGAIN) => break,
+                Err(error) => {
+                    debug!(%error, "can't read reports of containers' cgroups; listing them");
+                    self.synced = false;
+                    break;
+                }
             };
-            if is_container_id(id) {
-                scopes.push((id.to_string(), entry.path(), entry.ino()));
+            for event in &events {
+                self.take_in(event);
+            }
+        }
+        if !self.synced {
+            let mut listed = Vec::new();
+            for &(_, parent) in &self.watched {
+                list_scopes(&self.root, parent, &mut listed);
+            }
+            self.scopes = listed
+                .into_iter()
+                .map(|(id, path, inode)| (id, (path, inode)))
+                .collect();
+            self.synced = true;
+        }
+    }
+
+    /// Take in one report of a cgroup created or removed, or of reports lost.
+    fn take_in(&mut self, event: &InotifyEvent) {
+        if event.mask.contains(AddWatchFlags::IN_Q_OVERFLOW) {
+            self.synced = false;
+            return;
+        }
+        let Some(&(_, parent)) = self
+            .watched
+            .iter()
+            .find(|(descriptor, _)| *descriptor == event.wd)
+        else {
+            return;
+        };
+        if event.mask.contains(AddWatchFlags::IN_IGNORED) {
+            // The parent is gone: it is listed every time from now on.
+            self.watched
+                .retain(|(descriptor, _)| *descriptor != event.wd);
+            self.synced = false;
+            return;
+        }
+        let Some(name) = event.name.as_deref().and_then(|name| name.to_str()) else {
+            return;
+        };
+        let Some(id) = scope_id(parent, name) else {
+            return;
+        };
+        if event
+            .mask
+            .intersects(AddWatchFlags::IN_CREATE | AddWatchFlags::IN_MOVED_TO)
+        {
+            let Some((directory, _, _)) = PARENTS.get(parent) else {
+                return;
+            };
+            let path = self.root.join(directory).join(name);
+            if let Ok(metadata) = fs::metadata(&path) {
+                self.scopes.insert(id.to_string(), (path, metadata.ino()));
+            }
+        } else {
+            self.scopes.remove(id);
+        }
+    }
+
+    /// The cgroups in the watched parents.
+    fn iter(&self) -> impl Iterator<Item = (&str, &Path, u64)> {
+        self.scopes
+            .iter()
+            .map(|(id, (path, inode))| (id.as_str(), path.as_path(), *inode))
+    }
+
+    /// List the cgroups in the parents that aren't watched into `out`.
+    fn list_unwatched(&self, out: &mut Vec<(String, PathBuf, u64)>) {
+        for parent in 0..PARENTS.len() {
+            if !self.watched.iter().any(|(_, watched)| *watched == parent) {
+                list_scopes(&self.root, parent, out);
             }
         }
     }
-    scopes
 }
 
 fn is_container_id(value: &str) -> bool {
@@ -344,8 +526,12 @@ mod tests {
         let mut known = HashMap::new();
         let mut looked = Vec::new();
         let mut find = |scopes: &[(String, PathBuf, u64)], known: &mut _, namespace| {
+            let scopes: Vec<(&str, &Path, u64)> = scopes
+                .iter()
+                .map(|(id, path, inode)| (id.as_str(), path.as_path(), *inode))
+                .collect();
             find_in_scopes(
-                scopes,
+                &scopes,
                 known,
                 namespace,
                 |path| {
@@ -359,9 +545,9 @@ mod tests {
                     };
                     Some((10, namespace))
                 },
-                |_| false,
+                |_| Some(()),
             )
-            .map(|(id, _)| id[..1].to_string())
+            .map(|(id, _, ())| id[..1].to_string())
         };
         let scopes = [scope("a", 1), scope("b", 2)];
         assert_eq!(find(&scopes, &mut known, 2).as_deref(), Some("b"));
@@ -379,8 +565,101 @@ mod tests {
         let names: Vec<_> = looked.iter().filter_map(|path| path.to_str()).collect();
         assert_eq!(names, ["a", "b", "c", "a", "a"]);
         // Removed containers are forgotten.
-        find_in_scopes(&[scope("b", 2)], &mut known, 9, |_| None, |_| false);
+        let (id, path, inode) = scope("b", 2);
+        find_in_scopes(
+            &[(id.as_str(), path.as_path(), inode)],
+            &mut known,
+            9,
+            |_| None,
+            |_| Some(()),
+        );
         assert_eq!(known.keys().map(|id| &id[..1]).collect::<Vec<_>>(), ["b"]);
+    }
+
+    #[test]
+    fn keeps_containers_cgroups_from_reports_of_their_parents() {
+        let root = std::env::temp_dir().join(format!("portcullis-scopes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("system.slice").join("docker.service")).expect("dirs");
+        let a = "a".repeat(64);
+        let existing = root.join("system.slice").join(format!("docker-{a}.scope"));
+        fs::create_dir_all(&existing).expect("dirs");
+        let ids = |scopes: &CgroupScopes| {
+            let mut unwatched = Vec::new();
+            scopes.list_unwatched(&mut unwatched);
+            let mut ids: Vec<String> = scopes
+                .iter()
+                .map(|(id, _, _)| id[..1].to_string())
+                .chain(unwatched.iter().map(|(id, _, _)| id[..1].to_string()))
+                .collect();
+            ids.sort();
+            ids
+        };
+        let mut scopes = CgroupScopes::new(root.clone());
+        // `docker` doesn't exist: listed every time, not watched.
+        assert_eq!(scopes.watched.len(), 1);
+        scopes.refresh();
+        assert_eq!(ids(&scopes), ["a"]);
+        // Created and removed: reported.
+        let b = root
+            .join("system.slice")
+            .join(format!("docker-{}.scope", "b".repeat(64)));
+        fs::create_dir(&b).expect("dir");
+        fs::create_dir(root.join("system.slice").join("other.scope")).expect("dir");
+        scopes.refresh();
+        assert_eq!(ids(&scopes), ["a", "b"]);
+        let inode = fs::metadata(&b)
+            .map(|metadata| metadata.ino())
+            .expect("inode");
+        assert!(
+            scopes
+                .iter()
+                .any(|(_, path, found)| path == b && found == inode)
+        );
+        fs::remove_dir(&existing).expect("rmdir");
+        scopes.refresh();
+        assert_eq!(ids(&scopes), ["b"]);
+        // The parent of cgroupfs's cgroups appears: listed, though not watched.
+        fs::create_dir_all(root.join("docker").join("c".repeat(64))).expect("dirs");
+        scopes.refresh();
+        assert_eq!(ids(&scopes), ["b", "c"]);
+        // Reports lost (`IN_Q_OVERFLOW`): listed again. Here, a cgroup whose report the
+        // table didn't take in.
+        fs::create_dir(
+            root.join("system.slice")
+                .join(format!("docker-{}.scope", "d".repeat(64))),
+        )
+        .expect("dir");
+        scopes.refresh();
+        scopes.scopes.remove(&"d".repeat(64));
+        assert_eq!(ids(&scopes), ["b", "c"]);
+        let descriptor = scopes
+            .watched
+            .first()
+            .map(|(descriptor, _)| *descriptor)
+            .expect("watched");
+        scopes.take_in(&InotifyEvent {
+            wd: descriptor,
+            mask: AddWatchFlags::IN_Q_OVERFLOW,
+            cookie: 0,
+            name: None,
+        });
+        scopes.refresh();
+        assert_eq!(ids(&scopes), ["b", "c", "d"]);
+        // The watched parent goes away (`IN_IGNORED`): from then on it is listed every time,
+        // also once it is back.
+        fs::remove_dir_all(root.join("system.slice")).expect("rmdir");
+        scopes.refresh();
+        assert_eq!(scopes.watched.len(), 0);
+        assert_eq!(ids(&scopes), ["c"]);
+        fs::create_dir_all(
+            root.join("system.slice")
+                .join(format!("docker-{}.scope", "e".repeat(64))),
+        )
+        .expect("dirs");
+        scopes.refresh();
+        assert_eq!(ids(&scopes), ["c", "e"]);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -394,7 +673,15 @@ mod tests {
         fs::write(scope.join("cgroup.procs"), "").expect("procs");
         fs::write(nested.join("cgroup.procs"), "42\n43\n").expect("procs");
 
-        let scopes = docker_scopes(&root);
+        // As discovery takes them: from the watched parents, and from those that aren't
+        // (`docker`, which isn't there).
+        let mut cgroups = CgroupScopes::new(root.clone());
+        cgroups.refresh();
+        let mut scopes: Vec<(String, PathBuf, u64)> = cgroups
+            .iter()
+            .map(|(id, path, inode)| (id.to_string(), path.to_path_buf(), inode))
+            .collect();
+        cgroups.list_unwatched(&mut scopes);
         let inode = fs::metadata(&scope)
             .map(|metadata| std::os::unix::fs::MetadataExt::ino(&metadata))
             .expect("inode");
@@ -435,8 +722,12 @@ mod tests {
             policy_file::DEFAULT_POLICY_DIR.into(),
         )
         .expect("discovery");
+        let mut ports = PortFinder::open().expect("ports");
+        ports.refresh().expect("interfaces");
         let started = std::time::Instant::now();
-        let container = discovery.container(index, &networks).expect("lookup");
+        let container = discovery
+            .container(index, &networks, &ports)
+            .expect("lookup");
         let elapsed = started.elapsed();
         let _ = std::io::Write::write_fmt(
             &mut std::io::stderr(),

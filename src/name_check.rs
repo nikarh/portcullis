@@ -255,7 +255,7 @@ struct ReportKey {
 
 /// A connection being checked.
 struct Checked {
-    source: SourceInfo,
+    source: Arc<SourceInfo>,
     phase: Phase,
     stream: Stream,
     /// Held packets, by ID, with the stream offset their data ends at.
@@ -785,6 +785,14 @@ impl<S: Sets, T: Tracking> Checker<S, T> {
             self.deny_packet(key, id, "the client resent data changed", out);
             return;
         }
+        // A client sends data again when no acknowledgement came. Until one comes, it
+        // resends only the first segment it lacks one for, never one lost after it: the
+        // copy goes to the server, for it to acknowledge. The server can't act on the start
+        // of a ClientHello or request head; the rest stays held until checked.
+        if old == data.len() {
+            out.verdicts.push((id, QueueVerdict::Accept));
+            return;
+        }
         if offset > stream.next {
             stream.ahead.insert(offset, data.to_vec());
         } else if end > stream.next {
@@ -1305,7 +1313,7 @@ mod tests {
         );
         let plan = Plan::build(&state, &mut MockResolver::default(), &[], false);
         let directory = Directory::default();
-        directory.update(&plan);
+        directory.update(&std::sync::Arc::new(plan.clone()));
         let mut sets = FakeSets::default();
         sets.0
             .insert((set(test_support::HOST), IpAddr::from(SHARED)));
@@ -1630,6 +1638,32 @@ mod tests {
         assert_eq!(
             out.verdicts,
             [(late, QueueVerdict::Accept), (early, QueueVerdict::Accept)]
+        );
+    }
+
+    #[test]
+    fn lets_a_segment_sent_again_through_for_the_server_to_acknowledge() {
+        let mut connection = Connection::new(checker(false, LogAllowed::Never), SHARED, 443);
+        connection.open();
+        let hello = client_hello_for(test_support::HOST);
+        let (first, out) = connection.client(0, &hello[..40]);
+        assert_eq!(out.verdicts, []);
+        // The segment between is lost; the client gets no acknowledgement and sends its
+        // first segment again, and only once the server acknowledges it, the one lost.
+        let (last, out) = connection.client(80, &hello[80..]);
+        assert_eq!(out.verdicts, []);
+        let (again, out) = connection.client(0, &hello[..40]);
+        assert_eq!(out.verdicts, [(again, QueueVerdict::Accept)]);
+        let (id, out) = connection.acknowledge(40);
+        assert_eq!(out.verdicts, [(id, QueueVerdict::Accept)]);
+        let (lost, out) = connection.client(40, &hello[40..80]);
+        assert_eq!(
+            out.verdicts,
+            [
+                (first, QueueVerdict::Accept),
+                (last, QueueVerdict::Accept),
+                (lost, QueueVerdict::Accept)
+            ]
         );
     }
 

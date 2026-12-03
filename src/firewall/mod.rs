@@ -13,13 +13,12 @@ use thiserror::Error;
 pub use elements::SetLookup;
 pub use nftables::{
     CtMarkBits, DEFAULT_CONNECTION_LIMIT, DEFAULT_CT_MARK_MASK, DNS_ALLOWED_MARK, DNS_DENIED_MARK,
-    DenyAction, HOLD_EXPIRED_MARK, LOG_PREFIX, LogAllowed, NAME_ALLOWED_MARK, NAME_DENIED_MARK,
-    NAME_WATCH_MARK, NameChecks, NftablesFirewall, Options, Restored, Update,
+    DenyAction, HOLD_CHECKED_MARK, HOLD_EXPIRED_MARK, LOG_PREFIX, LogAllowed, NAME_ALLOWED_MARK,
+    NAME_DENIED_MARK, NAME_WATCH_MARK, NameChecks, NftablesFirewall, Options, Restored, Update,
 };
-#[cfg(test)]
-pub use plan::HostSetId;
 pub use plan::{
-    Destination, HostSet, PRIVATE_V4, PRIVATE_V6, Plan, Rule, SET_PREFIX_V4, SET_PREFIX_V6, Source,
+    Destination, HostSet, HostSetId, PRIVATE_V4, PRIVATE_V6, Plan, Rule, SET_PREFIX_V4,
+    SET_PREFIX_V6, Source,
 };
 pub use ruleset::TABLE_NAME;
 

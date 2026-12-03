@@ -26,6 +26,7 @@ pub(crate) const NLMSG_ERROR: u16 = 2;
 pub(crate) const NLM_F_REQUEST: u16 = 1;
 const NLM_F_ACK: u16 = 4;
 const NLA_TYPE_MASK: u16 = 0x3fff;
+const NLA_F_NESTED: u16 = 0x8000;
 /// `ENOBUFS`: the kernel dropped messages because the socket's buffer was full.
 const ENOBUFS: i32 = 105;
 
@@ -565,13 +566,30 @@ fn flags(flags: u32) -> Vec<u8> {
 }
 
 pub(crate) fn attribute(kind: u16, value: &[u8]) -> Vec<u8> {
-    let length = 4 + value.len();
-    let mut attribute = Vec::with_capacity(align4(length));
-    attribute.extend_from_slice(&u16::try_from(length).unwrap_or(u16::MAX).to_ne_bytes());
-    attribute.extend_from_slice(&kind.to_ne_bytes());
-    attribute.extend_from_slice(value);
-    attribute.resize(align4(length), 0);
+    let mut attribute = Vec::with_capacity(align4(4 + value.len()));
+    push_attribute(&mut attribute, kind, value);
     attribute
+}
+
+/// Append an attribute to `buffer`, padded to 4 bytes.
+pub(crate) fn push_attribute(buffer: &mut Vec<u8>, kind: u16, value: &[u8]) {
+    let length = 4 + value.len();
+    buffer.extend_from_slice(&u16::try_from(length).unwrap_or(u16::MAX).to_ne_bytes());
+    buffer.extend_from_slice(&kind.to_ne_bytes());
+    buffer.extend_from_slice(value);
+    buffer.resize(buffer.len() + align4(length) - length, 0);
+}
+
+/// Append a nested attribute to `buffer`, with the attributes `content` writes.
+pub(crate) fn push_nested(buffer: &mut Vec<u8>, kind: u16, content: impl FnOnce(&mut Vec<u8>)) {
+    let start = buffer.len();
+    buffer.extend_from_slice(&[0; 2]);
+    buffer.extend_from_slice(&(kind | NLA_F_NESTED).to_ne_bytes());
+    content(buffer);
+    let length = u16::try_from(buffer.len() - start).unwrap_or(u16::MAX);
+    if let Some(field) = buffer.get_mut(start..start + 2) {
+        field.copy_from_slice(&length.to_ne_bytes());
+    }
 }
 
 pub(crate) struct Message<'a> {

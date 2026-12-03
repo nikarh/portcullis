@@ -11,6 +11,7 @@ mod dns_filter;
 mod dns_inspect;
 mod docker;
 mod events;
+mod fast_hash;
 mod firewall;
 mod host_dns;
 mod host_refresh;
@@ -63,7 +64,7 @@ use crate::logging::LoggingError;
 use crate::model::{ContainerId, RuntimeState, RuntimeStateAction};
 use crate::monitor::{DockerMonitor, Fetched, MonitorError};
 use crate::nfnetlink::{Overruns, QueueOverflow, is_overrun};
-use crate::owners::Owners;
+use crate::owners::{Owners, OwnersWriter};
 use crate::source_hold::SourceHold;
 
 /// Cargo.toml's version, with `PORTCULLIS_VERSION_SUFFIX` at build time (see build.rs).
@@ -465,6 +466,10 @@ struct Applier {
     managed: HashMap<IpAddr, Managed>,
     /// The container (and its MAC) each container address belonged to at the last update.
     owners: Owners,
+    owners_writer: OwnersWriter,
+    /// Forgets the tracked connections of addresses that change hands.
+    connections: conntrack::Forgetter,
+    host_dns: host_dns::HostDns,
     /// Containers already reported as not having observable DNS.
     unobservable_reported: HashSet<String>,
     /// Containers whose bridge port can't be found, and why, as last reported.
@@ -484,7 +489,7 @@ struct Applier {
 /// update to apply already. Of updates that come faster than that, the latest is saved.
 /// Dropping it waits for the last one to be saved.
 struct Saver {
-    plans: Option<Sender<Plan>>,
+    plans: Option<Sender<Arc<Plan>>>,
     thread: Option<thread::JoinHandle<()>>,
     /// The last save failed: the rules in place aren't saved yet.
     failed: Arc<AtomicBool>,
@@ -492,7 +497,7 @@ struct Saver {
 
 impl Saver {
     fn spawn(firewall: Arc<NftablesFirewall>) -> Self {
-        let (plans, received) = unbounded::<Plan>();
+        let (plans, received) = unbounded::<Arc<Plan>>();
         let failed = Arc::new(AtomicBool::new(false));
         let failing = Arc::clone(&failed);
         let thread = thread::spawn(move || {
@@ -517,7 +522,7 @@ impl Saver {
         self.failed.load(Ordering::Relaxed)
     }
 
-    fn save(&self, plan: Plan) {
+    fn save(&self, plan: Arc<Plan>) {
         if let Some(plans) = &self.plans {
             let _ = plans.send(plan);
         }
@@ -554,9 +559,11 @@ fn apply_retry(failures: u32) -> Option<Duration> {
 impl Applier {
     fn apply(&mut self, state: &mut RuntimeState) -> Result<(), MainError> {
         let started = Instant::now();
-        // Re-read on every update, so changes to the host's DNS configuration are picked up.
-        let host_resolvers = host_dns::host_resolvers();
-        state.set_daemon_dns(host_dns::docker_daemon_dns());
+        // Read again if it changed (and wasn't taken in yet), or if it isn't watched.
+        self.host_dns.refresh();
+        if state.daemon_dns() != self.host_dns.daemon() {
+            state.set_daemon_dns(self.host_dns.daemon().to_vec());
+        }
         let finding = Instant::now();
         let found = match self.ports.find(state) {
             Ok(found) => found,
@@ -576,14 +583,26 @@ impl Applier {
         let result = {
             let mut hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
             let directory = &self.directory;
+            let source_hold = &self.source_hold;
+            let owners_writer = &self.owners_writer;
             self.firewall.apply_with(
                 state,
                 &mut *hosts,
-                &host_resolvers,
+                self.host_dns.resolvers(),
                 self.monitor_all,
-                |plan| directory.expect(plan),
+                |plan| {
+                    // Who the addresses belong to under these rules is saved before they
+                    // are in place.
+                    owners_writer.wait();
+                    directory.expect(plan);
+                },
+                // Before anything else: packets held for the rules go through them.
+                |plan| directory.update_then(plan, || source_hold.rules_applied()),
             )
         };
+        if self.owners_writer.take_failed() {
+            self.owners.save_failed();
+        }
         match result {
             Ok(Update {
                 plan,
@@ -600,14 +619,12 @@ impl Applier {
             }
             Ok(Update { plan, .. }) => {
                 self.failures = 0;
-                self.directory.update(&plan);
                 // "applied" closes an update: everything it caused comes before it.
                 self.report_changes(state, &plan);
                 self.bus.applied(
                     plan.sources.iter().map(|source| source.address).collect(),
                     plan.unresolved_hosts.clone(),
                 );
-                self.source_hold.rules_applied();
                 let _ = self.refresh.send(());
                 info!("firewall rules applied");
                 debug!(
@@ -620,6 +637,9 @@ impl Applier {
                 Ok(())
             }
             Err(error) => {
+                // The rules in place are still the earlier ones: reports are attributed by
+                // them, not by the sources of the plan that wasn't put in place.
+                self.directory.forget_expected();
                 self.failures = self.failures.saturating_add(1);
                 self.bus.publish(&Event::ApplyFailed {
                     error: error.to_string(),
@@ -649,31 +669,21 @@ impl Applier {
     /// for a new owner are applied (see `conntrack` and `owners`).
     fn forget_reassigned_connections(&mut self, state: &RuntimeState) {
         let reassigned = self.owners.update(state);
-        if let Err(error) = conntrack::forget(&reassigned) {
+        // Written while the rules are rendered; the rules wait for it.
+        self.owners_writer.start(&mut self.owners);
+        if let Err(error) = self.connections.forget(&reassigned) {
             warn!(%error, "can't forget the tracked connections of reassigned addresses; a container that got a removed container's address may keep using its connections");
-        }
-        if let Err(error) = self.owners.save() {
-            warn!(%error, "can't save who container addresses belong to; a container that gets a removed container's address while Portcullis isn't running may keep using its connections");
         }
     }
 
     /// Container addresses that became managed or released, and containers whose DNS
     /// lookups Portcullis can't see.
     fn report_changes(&mut self, state: &RuntimeState, plan: &Plan) {
-        let current: HashMap<IpAddr, Managed> = plan
-            .sources
-            .iter()
-            .map(|source| {
-                (
-                    source.address,
-                    Managed {
-                        container: source.container.to_string(),
-                        network: source.network.clone(),
-                        monitor: source.monitor,
-                    },
-                )
-            })
-            .collect();
+        let is = |managed: &Managed, source: &firewall::Source| {
+            managed.container == source.container.as_str()
+                && managed.network == source.network
+                && managed.monitor == source.monitor
+        };
         let change = |action, address: IpAddr, managed: &Managed| {
             Event::Container(ContainerChange {
                 action,
@@ -687,19 +697,36 @@ impl Applier {
                 },
             })
         };
-        for (address, managed) in &self.managed {
-            if current.get(address) != Some(managed) {
-                self.bus
-                    .publish(&change(ContainerAction::Released, *address, managed));
+        // Only what changed is compared and kept anew: an update usually changes one
+        // container of many.
+        let current: HashMap<IpAddr, &firewall::Source> = plan
+            .sources
+            .iter()
+            .map(|source| (source.address, source))
+            .collect();
+        let bus = &self.bus;
+        self.managed.retain(|address, managed| {
+            let kept = current
+                .get(address)
+                .is_some_and(|source| is(managed, source));
+            if !kept {
+                bus.publish(&change(ContainerAction::Released, *address, managed));
             }
-        }
-        for (address, managed) in &current {
-            if self.managed.get(address) != Some(managed) {
-                self.bus
-                    .publish(&change(ContainerAction::Managed, *address, managed));
+            kept
+        });
+        for (address, source) in current {
+            if self.managed.contains_key(&address) {
+                continue;
             }
+            let managed = Managed {
+                container: source.container.to_string(),
+                network: source.network.clone(),
+                monitor: source.monitor,
+            };
+            self.bus
+                .publish(&change(ContainerAction::Managed, address, &managed));
+            self.managed.insert(address, managed);
         }
-        self.managed = current;
 
         for container in state.containers().values() {
             if container.attachments.is_empty()
@@ -721,13 +748,13 @@ impl Applier {
                 message: "Docker resolves this container's names from the host, where Portcullis can't see them: no domains on its events, and host: rules only allow what Portcullis resolves itself. Set dns in /etc/docker/daemon.json or on the container.".to_string(),
             }));
         }
-        let names: HashSet<String> = state
+        let names: HashSet<&str> = state
             .containers()
             .values()
-            .map(|container| container.name.to_string())
+            .map(|container| container.name.as_str())
             .collect();
         self.unobservable_reported
-            .retain(|name| names.contains(name));
+            .retain(|name| names.contains(name.as_str()));
     }
 }
 
@@ -749,12 +776,15 @@ fn discover(
         .missing_ports_reported
         .retain(|port| directory.by_port(*port).is_none());
     let mut changed = false;
+    if let Err(error) = applier.ports.refresh() {
+        debug!(%error, "can't bring the host's interfaces up to date");
+    }
     for port in ports {
         if applier.directory.by_port(port).is_some() {
             continue;
         }
         let started = Instant::now();
-        match discovery.container(port, state.networks()) {
+        match discovery.container(port, state.networks(), &applier.ports) {
             Ok(Some(container)) => {
                 let name = container.name.clone();
                 let placed = container.attachments.iter().all(|attachment| {
@@ -770,6 +800,9 @@ fn discover(
                     changed = true;
                 } else if !placed && applier.missing_ports_reported.insert(port) {
                     warn!(container = %name, port, "the rules didn't have the bridge port of a running container they knew; updating them");
+                    // Whatever made them lose it, the update asks for every container's
+                    // namespace again.
+                    applier.ports.forget_namespaces();
                     changed = true;
                 }
             }
@@ -1019,6 +1052,7 @@ fn run(config: &Config) -> Result<(), MainError> {
         refresh_rx,
         resolved_tx,
     );
+    let (host_dns_tx, host_dns_rx) = unbounded::<()>();
     let mut applier = Applier {
         source_hold,
         firewall: Arc::clone(&firewall),
@@ -1032,6 +1066,9 @@ fn run(config: &Config) -> Result<(), MainError> {
             warn!(%error, "can't read who container addresses belonged to at the last run");
             Owners::default()
         }),
+        owners_writer: OwnersWriter::spawn(),
+        connections: conntrack::Forgetter::default(),
+        host_dns: host_dns::HostDns::watch(host_dns_tx),
         unobservable_reported: HashSet::new(),
         port_problems: HashSet::new(),
         missing_ports_reported: HashSet::new(),
@@ -1088,6 +1125,15 @@ fn run(config: &Config) -> Result<(), MainError> {
                 // update reports it.
                 while resolved_rx.try_recv().is_ok() {}
                 if let Err(error) = applier.apply(&mut runtime_state) {
+                    error!(%error, "firewall apply failed; continuing");
+                }
+            }
+            recv(host_dns_rx) -> _ => {
+                // The host's DNS configuration changed: the rules follow its servers.
+                while host_dns_rx.try_recv().is_ok() {}
+                if applier.host_dns.refresh()
+                    && let Err(error) = applier.apply(&mut runtime_state)
+                {
                     error!(%error, "firewall apply failed; continuing");
                 }
             }

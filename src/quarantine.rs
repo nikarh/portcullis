@@ -135,7 +135,7 @@ mod tests {
             false,
         );
         let directory = Directory::default();
-        directory.update(&plan);
+        directory.update(&std::sync::Arc::new(plan.clone()));
         directory
     }
 

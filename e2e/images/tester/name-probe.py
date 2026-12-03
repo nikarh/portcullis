@@ -12,7 +12,7 @@ http: one request per host on one connection (keep-alive), each after the answer
 one before, SECONDS apart.
 raw: sends the data, and prints "answered" if anything comes back.
 quic: sends the Initial packets of a QUIC client for that name (captured, in
-/usr/local/share/quic), and prints the answer.
+/usr/local/share/quic), again every second without an answer, and prints the answer.
 
 Prints the body of the server's answer (the address it was sent to), one line per
 request, or what went wrong: "reset", "unreachable", "closed" or "timeout".
@@ -114,12 +114,21 @@ def raw(address, port, data):
 
 def quic(address, port, name):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.settimeout(4)
+    sock.settimeout(1)
     sock.connect((address, int(port)))
+    packets = []
     for path in sorted(glob.glob(f"/usr/local/share/quic/{name}-*.bin")):
         with open(path, "rb") as packet:
-            sock.send(packet.read())
-    return sock.recv(65536).decode(errors="replace").strip()
+            packets.append(packet.read())
+    # Without an answer, sent again, as a QUIC client does: a datagram may get lost.
+    for attempt in range(4):
+        for packet in packets:
+            sock.send(packet)
+        try:
+            return sock.recv(65536).decode(errors="replace").strip()
+        except TimeoutError:
+            if attempt == 3:
+                raise
 
 
 def main():

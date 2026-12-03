@@ -1,14 +1,13 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::net::IpAddr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ipnet::IpNet;
@@ -18,14 +17,15 @@ use super::FirewallError;
 use super::elements::{TimeoutSet, encode_timeouts};
 use super::netlink::{self, Encoder, NftSocket};
 use super::plan::{
-    DNS_PORT, Destination, HostSet, HostSetId, ICC_BROADCAST_V4, PRIVATE_V4, PRIVATE_V6, Plan,
-    Rule, SET_PREFIX_V4, SET_PREFIX_V6, Source,
+    DNS_PORT, Destination, HostSet, HostSetId, ICC_BROADCAST_V4, ManagedBridge, PRIVATE_V4,
+    PRIVATE_V6, Plan, Rule, SET_PREFIX_V4, SET_PREFIX_V6, Source,
 };
 use super::ruleset::{
     Batch, Chain, Command, CtState, Element, Expr, Key, KeyType, Object, Part, SetDecl, SetFlags,
     Stateful, TABLE_NAME, Table, Value, Verdict,
 };
-use crate::dns::{HostResolver, MAX_ADDRESSES_PER_HOST};
+use crate::dns::HostResolver;
+use crate::fast_hash::FastHash;
 use crate::model::{
     ConnectionLimit, ContainerName, MacAddress, PortState, Protocol, RuntimeState, Service,
 };
@@ -196,6 +196,16 @@ pub const DNS_DENIED_MARK: u32 = 0x7063_0002;
 /// Packet mark of held packets whose source stayed unknown: they are denied when they come
 /// back.
 pub const HOLD_EXPIRED_MARK: u32 = 0x7063_0001;
+/// Frames per second from managed containers' ports, with addresses or MACs their rules
+/// don't take for theirs, that are held for Portcullis to look at (see
+/// `render_unknown_sources`); those beyond it are denied at once. A container's own frames
+/// judged while an update is being committed are a few at a time.
+const HELD_FROM_MANAGED_PORTS_RATE: u32 = 100;
+
+/// Packet mark of held packets Portcullis has judged: those from a managed container's
+/// port that the rules still don't take for its own when they come back are denied as from
+/// an unknown source.
+pub const HOLD_CHECKED_MARK: u32 = 0x7063_0007;
 
 /// Packet marks of the verdicts on connections whose names are checked: the connection is
 /// allowed; it is allowed but its client's data stays watched (plain HTTP, whose every
@@ -251,10 +261,11 @@ pub struct NftablesFirewall<R = NetlinkRunner> {
 /// update deletes the ones it doesn't need anymore.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Installed {
-    chains: BTreeSet<Object>,
-    sets: BTreeSet<Object>,
-    /// The container of each managed address.
-    sources: BTreeMap<IpAddr, ContainerName>,
+    chains: BTreeSet<Chain>,
+    sets: BTreeSet<SetId>,
+    /// Chains and sets found in place at the start, by name, until an update accounts for
+    /// them: it deletes those it doesn't need.
+    leftovers: Leftovers,
     /// The slot of each managed address, which numbers its chains.
     slots: Slots,
     /// What the chains and sets hold, as far as an update needs to know to only write what
@@ -268,14 +279,74 @@ struct Installed {
     kept: bool,
     /// Hostname sets whose addresses to renew once the update is in place.
     renewals: Vec<Renewal>,
-    /// The plan of the last update, once it is in place.
-    applied: Option<Plan>,
+    /// The plan of the last update, once it is in place. Taken out by the next update.
+    applied: Option<Arc<Plan>>,
+    /// The plan of the last update put in place, to tell which addresses changed hands.
+    last: Option<Arc<Plan>>,
+}
+
+/// A set an update creates besides those every update does, by what it is: comparing
+/// them takes no names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum SetId {
+    /// Counts each port's connections (or new connections, `rate`) under a limit of
+    /// `value`, monitored or not: its name only tells those.
+    Limit { rate: bool, value: u32 },
+    /// The ports under a limit.
+    LimitPorts(Limit),
+    /// A hostname set, of IPv6 addresses or not.
+    Host(HostSetId, bool),
+}
+
+impl SetId {
+    fn object(self) -> Object {
+        let decl = match self {
+            Self::Limit { rate, value } => Limit {
+                rate,
+                value,
+                monitor: false,
+            }
+            .set(),
+            Self::LimitPorts(limit) => limit.ports(),
+            Self::Host(id, ipv6) => {
+                return Object {
+                    table: Table::Inet,
+                    name: id.name(host_set_prefix(ipv6)).to_string(),
+                };
+            }
+        };
+        Object {
+            table: decl.table,
+            name: decl.name.into_owned(),
+        }
+    }
+}
+
+/// The prefix of the names of hostname sets of IPv6 addresses, or IPv4 ones.
+const fn host_set_prefix(ipv6: bool) -> &'static str {
+    if ipv6 { SET_PREFIX_V6 } else { SET_PREFIX_V4 }
+}
+
+/// Chains and sets found in place at the start (not the base chains, nor the sets every
+/// update creates), by name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Leftovers {
+    chains: BTreeSet<Object>,
+    sets: BTreeSet<Object>,
+}
+
+impl Installed {
+    /// Whether the set `id` was there: created by an update, or found in place.
+    fn has_set(&self, id: SetId) -> bool {
+        self.sets.contains(&id)
+            || (!self.leftovers.sets.is_empty() && self.leftovers.sets.contains(&id.object()))
+    }
 }
 
 /// What [`NftablesFirewall::apply_with`] did.
 #[derive(Debug)]
 pub struct Update {
-    pub plan: Plan,
+    pub plan: Arc<Plan>,
     /// Whether anything was put in place: not when the rules were those of the plan already.
     pub changed: bool,
 }
@@ -307,12 +378,14 @@ impl Installed {
                 .contains(&set.name.as_str())
         };
         Self {
-            chains: found
-                .chains
-                .into_iter()
-                .filter_map(|(chain, base)| (!base).then_some(chain))
-                .collect(),
-            sets: found.sets.into_iter().filter(|set| !fixed(set)).collect(),
+            leftovers: Leftovers {
+                chains: found
+                    .chains
+                    .into_iter()
+                    .filter_map(|(chain, base)| (!base).then_some(chain))
+                    .collect(),
+                sets: found.sets.into_iter().filter(|set| !fixed(set)).collect(),
+            },
             found: true,
             ..Self::default()
         }
@@ -323,7 +396,7 @@ impl Installed {
 struct Written {
     /// What each source's chain was written from. A chain written from the same isn't
     /// written again.
-    rules: HashMap<Chain, ChainInputs>,
+    rules: SourceChains,
     /// The rules of the chains written from the plan as a whole: base chains, limits and
     /// ARP checks. A chain with the same rules isn't written again.
     fixed: HashMap<Chain, Vec<Vec<Expr>>>,
@@ -332,9 +405,11 @@ struct Written {
     /// The elements of each set besides those of hostnames and reports, so that only
     /// elements that changed are added and deleted. `None` when the sets may hold others:
     /// found in place at the start, or after an update failed.
-    elements: Option<HashMap<ElementSet, Vec<Element>>>,
+    elements: Option<SetElements>,
+    /// What the rules of `fixed` were rendered from.
+    fixed_view: Option<FixedView>,
     /// The addresses each hostname set was filled with, by set.
-    host_addresses: HashMap<String, String>,
+    host_addresses: HashMap<SetId, Vec<IpAddr>>,
 }
 
 /// What [`NftablesFirewall::restore`] found.
@@ -468,14 +543,15 @@ where
     where
         Hosts: HostResolver,
     {
-        self.apply_with(state, hosts, host_resolvers, monitor_all, |_| {})
-            .map(|update| update.plan)
+        self.apply_with(state, hosts, host_resolvers, monitor_all, |_| {}, |_| {})
+            .map(|update| Arc::unwrap_or_clone(update.plan))
     }
 
-    /// `apply`, calling `before` with the plan just before its rules are put in place.
+    /// `apply`, calling `before` with the plan just before its rules are put in place, and
+    /// `in_place` with it as soon as the kernel took them, before anything else.
     ///
     /// When the rules in place are those of the plan already (the last update put them in
-    /// place, see [`Plan::same_rules`]), nothing is put in place and `before` isn't called:
+    /// place, see [`Plan::same_rules`]), nothing is put in place and neither is called:
     /// changes of the state that don't change the rules, such as Docker's report of a
     /// container found before it, cost no update.
     pub fn apply_with<Hosts>(
@@ -484,13 +560,14 @@ where
         hosts: &mut Hosts,
         host_resolvers: &[IpAddr],
         monitor_all: bool,
-        before: impl FnOnce(&Plan),
+        before: impl FnOnce(&Arc<Plan>),
+        in_place: impl FnOnce(&Arc<Plan>),
     ) -> Result<Update, FirewallError>
     where
         Hosts: HostResolver,
     {
         let started = Instant::now();
-        let plan = Plan::build(state, hosts, host_resolvers, monitor_all);
+        let plan = Arc::new(Plan::build(state, hosts, host_resolvers, monitor_all));
         let planned = started.elapsed();
         let mut installed = self
             .installed
@@ -503,7 +580,7 @@ where
                 .take()
                 .is_some_and(|applied| applied.same_rules(&plan))
             {
-                current.applied = Some(plan.clone());
+                current.applied = Some(Arc::clone(&plan));
                 debug!(
                     container_count = state.containers().len(),
                     "the rules in place are the same; nothing to change"
@@ -527,6 +604,7 @@ where
         // the next one writes every chain again.
         let now_installed =
             render_apply_script(&plan, self.options, installed.as_mut(), &mut batch);
+        let rendered = started.elapsed();
         before(&plan);
         let mut now_installed = match self.runner.run(&batch) {
             Ok(()) => now_installed,
@@ -541,6 +619,8 @@ where
             }
             Err(error) => return Err(error),
         };
+        let sent = started.elapsed();
+        in_place(&plan);
         for renewal in std::mem::take(&mut now_installed.renewals) {
             let set = TimeoutSet {
                 name: &renewal.set,
@@ -550,10 +630,18 @@ where
                 warn!(%error, set = renewal.set, "can't renew the addresses of a hostname set");
             }
         }
-        now_installed.applied = Some(plan.clone());
+        now_installed.applied = Some(Arc::clone(&plan));
+        now_installed.last = Some(Arc::clone(&plan));
         *installed = Some(now_installed);
         drop(installed);
-        debug!(plan = ?planned, total = ?started.elapsed(), "nftables update timings");
+        debug!(
+            plan = ?planned,
+            render = ?rendered,
+            sent = ?sent,
+            commands = batch.commands.len(),
+            total = ?started.elapsed(),
+            "nftables update timings"
+        );
         Ok(Update {
             plan,
             changed: true,
@@ -567,7 +655,14 @@ where
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .map(|installed| installed.slots.0.clone())
+            .map(|installed| {
+                installed
+                    .slots
+                    .0
+                    .iter()
+                    .map(|(address, slot)| (*address, *slot))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -699,7 +794,18 @@ pub(super) fn fresh_batch_with_slots(
     slots: &BTreeMap<IpAddr, usize>,
 ) -> Batch {
     let mut batch = Batch::default();
-    render_update(plan, options, None, Slots(slots.clone()), &mut batch);
+    render_update(
+        plan,
+        options,
+        None,
+        Slots(
+            slots
+                .iter()
+                .map(|(address, slot)| (*address, *slot))
+                .collect(),
+        ),
+        &mut batch,
+    );
     batch
 }
 
@@ -834,6 +940,18 @@ impl Outcome {
     }
 }
 
+/// The prefix of the log statements of `verdict` for `reason`: made once for each, rather
+/// than for every rule of every update. There are a few dozen.
+fn log_prefix(verdict: char, reason: &'static str) -> &'static str {
+    static PREFIXES: LazyLock<Mutex<HashMap<(char, &'static str), &'static str>>> =
+        LazyLock::new(Mutex::default);
+    PREFIXES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry((verdict, reason))
+        .or_insert_with(|| String::leak(format!("{LOG_PREFIX}:{verdict}:{reason}")))
+}
+
 /// Recently reported flows: (source, destination, protocol, port), one set per address
 /// family and table. A flow is reported once per timeout, however many packets it sends.
 const LOGGED_SET_V4: &str = "logged4";
@@ -916,7 +1034,7 @@ fn decide(out: &mut Batch, chain: Chain, head: Vec<Expr>, outcome: Outcome) {
             LogKey::Arp => (LOGGED_SET_ARP, ARP),
         };
         let log = Expr::Log {
-            prefix: Cow::Owned(format!("{LOG_PREFIX}:{verdict}:{reason}")),
+            prefix: Cow::Borrowed(log_prefix(verdict, reason)),
             group: outcome.options.log_group,
             snaplen: outcome.snaplen,
         };
@@ -1006,19 +1124,21 @@ fn render_update(
         render_table_reset(out);
         (&empty, Written::default())
     };
-    let mut elements = Elements::default();
     let slots = Slots::assign(plan, &previous.slots);
+    // The slot of each source, in the plan's order.
+    let slot_of: Vec<usize> = plan.sources.iter().map(|source| slots.of(source)).collect();
     // Flows are remembered by address: when an address goes to another container, or to
     // none, its flows must be reported again.
-    let sources: BTreeMap<IpAddr, ContainerName> = plan
-        .sources
-        .iter()
-        .map(|source| (source.address, source.container.clone()))
-        .collect();
-    let reassigned = previous
-        .sources
-        .iter()
-        .any(|(address, container)| sources.get(address) != Some(container));
+    let reassigned = previous.last.as_deref().is_some_and(|last| {
+        let now: HashMap<IpAddr, &ContainerName, FastHash> = plan
+            .sources
+            .iter()
+            .map(|source| (source.address, &source.container))
+            .collect();
+        last.sources
+            .iter()
+            .any(|source| now.get(&source.address) != Some(&&source.container))
+    });
     let mut declared = Declarations {
         previous: std::mem::take(&mut written.declared),
         now: HashSet::new(),
@@ -1028,88 +1148,120 @@ fn render_update(
         declared.declare(out, Declaration::Chain(Chain::Output));
     }
 
+    // What the sets hold: what the sources that changed put in or took out, or, when what
+    // they hold isn't known, all of it, written after emptying them.
+    let mut known = written.elements.take();
+    let changes = known
+        .as_mut()
+        .map(|elements| elements.update(plan, options, &slot_of));
+    let elements = known.unwrap_or_else(|| {
+        let mut elements = SetElements::default();
+        elements.update(plan, options, &slot_of);
+        elements
+    });
+    let view = FixedView::of(plan, &elements);
+
     let mut installed = render_objects(
         out,
         plan,
         options,
         previous,
-        &slots,
+        &slot_of,
+        &view.limits,
         &mut written.host_addresses,
         &mut declared,
-        &mut elements,
     );
-    installed.sources = sources;
 
     render_source_chains(
         out,
         plan,
         options,
-        &slots,
+        &slot_of,
         &mut written.rules,
         &mut installed,
     );
 
-    let mut fixed = Batch::default();
-    render_fixed_chains(&mut fixed, plan, options, &slots, &mut elements);
-    installed.written.fixed = write_changed_chains(out, plan, options, fixed, &written.fixed);
-    elements.fill(
-        ElementSet::Quarantined,
-        plan.sources
-            .iter()
-            .filter(|source| source.quarantined && !source.monitor)
-            .filter_map(|source| source.port.known())
-            .map(|port| port.name.as_str())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(|port| Element::of(&[Part::Ifname(port)])),
-    );
-    elements.render(out, written.elements.as_ref());
-    installed.written.elements = Some(elements.0);
+    if written.fixed_view.as_ref() == Some(&view) {
+        // Rendered from the same: the same rules as written before.
+        installed.written.fixed = std::mem::take(&mut written.fixed);
+    } else {
+        let mut fixed = Batch::default();
+        render_fixed_chains(&mut fixed, &view, options);
+        installed.written.fixed =
+            write_changed_chains(out, &view.bridges, options, fixed, &written.fixed);
+    }
+    installed.written.fixed_view = Some(view);
+    elements.render(out, changes.as_ref());
+    installed.written.elements = Some(elements);
     installed.written.declared = declared.now;
-    // Nothing references them anymore: their map elements are gone, and the chains whose
-    // rules used the sets were written again. The chains of name checks refer to each
-    // other: they are all emptied before any is deleted.
-    let removed: Vec<&Object> = previous.chains.difference(&installed.chains).collect();
-    for chain in [Chain::NameCheck, Chain::NameWatch, Chain::NameQueue] {
-        if removed.contains(&&chain.object()) {
-            out.push(Command::FlushChain(chain));
-        }
-    }
-    for chain in removed {
-        out.push(Command::DeleteChain(chain.clone()));
-    }
-    for set in previous.sets.difference(&installed.sets) {
-        out.push(Command::DeleteSet(set.clone()));
-    }
+    render_removed(out, previous, &installed);
     installed.slots = slots;
     installed
 }
 
+/// Delete the chains and sets `previous` had that `installed` doesn't. Nothing references
+/// them anymore: their map elements are gone, and the chains whose rules used the sets were
+/// written again. The chains of name checks refer to each other: they are all emptied
+/// before any is deleted.
+fn render_removed(out: &mut Batch, previous: &Installed, installed: &Installed) {
+    let removed: Vec<Object> = previous
+        .chains
+        .difference(&installed.chains)
+        .map(|chain| chain.object())
+        .chain(left_over(
+            &previous.leftovers.chains,
+            installed.chains.iter().map(|chain| chain.object()),
+        ))
+        .collect();
+    for chain in [Chain::NameCheck, Chain::NameWatch, Chain::NameQueue] {
+        if removed.contains(&chain.object()) {
+            out.push(Command::FlushChain(chain));
+        }
+    }
+    for chain in removed {
+        out.push(Command::DeleteChain(chain));
+    }
+    let removed: Vec<Object> = previous
+        .sets
+        .difference(&installed.sets)
+        .map(|set| set.object())
+        .chain(left_over(
+            &previous.leftovers.sets,
+            installed.sets.iter().map(|set| set.object()),
+        ))
+        .collect();
+    for set in removed {
+        out.push(Command::DeleteSet(set));
+    }
+}
+
+/// Of the chains or sets found in place at the start (`leftovers`), those an update doesn't
+/// have (`now`, by name, only made when there are any).
+fn left_over(
+    leftovers: &BTreeSet<Object>,
+    now: impl Iterator<Item = Object>,
+) -> impl Iterator<Item = Object> {
+    let now: BTreeSet<Object> = if leftovers.is_empty() {
+        BTreeSet::new()
+    } else {
+        now.collect()
+    };
+    leftovers
+        .iter()
+        .filter(move |object| !now.contains(*object))
+        .cloned()
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
 /// The rules of the chains written from the plan as a whole: base chains, limits and ARP
 /// checks.
-fn render_fixed_chains(
-    out: &mut Batch,
-    plan: &Plan,
-    options: Options,
-    slots: &Slots,
-    elements: &mut Elements,
-) {
+fn render_fixed_chains(out: &mut Batch, view: &FixedView, options: Options) {
     // Routed traffic.
     let base = Chain::Base(Table::Inet);
-    let bridges = |mode: Option<bool>| {
-        plan.bridges
-            .iter()
-            .filter(move |bridge| mode.is_none_or(|monitor| bridge.monitor == monitor))
-            .map(|bridge| Element::of(&[Part::Ifname(&bridge.name)]))
-    };
-    elements.fill(NamedSet::InetBridges, bridges(None));
-    elements.fill(NamedSet::InetEnforcedBridges, bridges(Some(false)));
-    elements.fill(NamedSet::BridgeBridges, bridges(None));
-    elements.fill(NamedSet::MonitoredBridges, bridges(Some(true)));
-    elements.fill(NamedSet::EnforcedBridges, bridges(Some(false)));
-    render_name_check(out, plan, options);
+    render_name_check(out, &view.bridges, options);
     if let Some(queue) = options.dns_queue
-        && !plan.bridges.is_empty()
+        && !view.bridges.is_empty()
     {
         // Hold DNS answers to managed containers until the addresses they contain are
         // allowed. `bypass` lets them through when Portcullis isn't listening.
@@ -1133,23 +1285,23 @@ fn render_fixed_chains(
     // ports through Docker's userland proxy) leaves the container's network as much as
     // routed traffic does, and follows the same rules.
     for base in [base, Chain::Input] {
-        render_egress_dispatch(out, plan, options, base, slots, elements);
+        render_egress_dispatch(out, view, options, base);
     }
 
     // Everything entering a managed network's bridge from a container: source checks and
     // traffic between containers on the same network. Established traffic only passes
     // once its source checks out, in the ICC chains: a container could otherwise send with
     // another container's address into that container's connections.
-    if !plan.bridges.is_empty() {
-        render_bridge_dispatch(out, plan, options, slots, elements);
-        render_link_local(out, plan, options);
-        render_bridged_destinations(out, plan, options);
+    if !view.bridges.is_empty() {
+        render_bridge_dispatch(out, view, options);
+        render_link_local(out, &view.bridges, options);
+        render_bridged_destinations(out, &view.bridges, options);
     }
 }
 
 /// The chains written from the plan as a whole, as an update with `plan` has them.
-fn fixed_chains(plan: &Plan, options: Options) -> impl Iterator<Item = Chain> {
-    let bridged = !plan.bridges.is_empty();
+fn fixed_chains(bridges: &[ManagedBridge], options: Options) -> impl Iterator<Item = Chain> {
+    let bridged = !bridges.is_empty();
     let names = options.name_checks.is_some();
     [
         Chain::Base(Table::Inet),
@@ -1182,12 +1334,12 @@ fn fixed_chains(plan: &Plan, options: Options) -> impl Iterator<Item = Chain> {
 /// when its rules stay the same, which they do while the networks and options do.
 fn write_changed_chains(
     out: &mut Batch,
-    plan: &Plan,
+    bridges: &[ManagedBridge],
     options: Options,
     fixed: Batch,
     previous: &HashMap<Chain, Vec<Vec<Expr>>>,
 ) -> HashMap<Chain, Vec<Vec<Expr>>> {
-    let mut rules: HashMap<Chain, Vec<Vec<Expr>>> = fixed_chains(plan, options)
+    let mut rules: HashMap<Chain, Vec<Vec<Expr>>> = fixed_chains(bridges, options)
         .map(|chain| (chain, Vec::new()))
         .collect();
     for command in fixed.commands {
@@ -1195,7 +1347,7 @@ fn write_changed_chains(
             rules.entry(chain).or_default().push(exprs);
         }
     }
-    for chain in fixed_chains(plan, options) {
+    for chain in fixed_chains(bridges, options) {
         let Some(new) = rules.get(&chain) else {
             continue;
         };
@@ -1266,12 +1418,12 @@ fn render_source_chains(
     out: &mut Batch,
     plan: &Plan,
     options: Options,
-    slots: &Slots,
-    previous: &mut HashMap<Chain, ChainInputs>,
+    slots: &[usize],
+    previous: &mut SourceChains,
     installed: &mut Installed,
 ) {
-    for source in &plan.sources {
-        let chain = Chain::Egress(slots.of(source));
+    for (source, &slot) in plan.sources.iter().zip(slots) {
+        let chain = Chain::Egress(slot);
         let rules = plan.egress_rules(source);
         let written = Written::chain(plan, source, chain, rules, previous, installed);
         if !written {
@@ -1290,7 +1442,7 @@ fn render_source_chains(
             );
         }
         if source.address.is_ipv4() && icc_chain_needed(plan, source, options) {
-            let chain = Chain::Icc(slots.of(source));
+            let chain = Chain::Icc(slot);
             let rules = plan.icc_rules(source);
             if !Written::chain(plan, source, chain, rules, previous, installed) {
                 begin_chain(out, chain);
@@ -1376,15 +1528,39 @@ impl Written {
         source: &Source,
         chain: Chain,
         rules: &[Rule],
-        previous: &mut HashMap<Chain, ChainInputs>,
+        previous: &mut SourceChains,
         installed: &mut Installed,
     ) -> bool {
-        let (inputs, written) = match previous.remove(&chain) {
+        let (inputs, written) = match previous.of(chain).and_then(Option::take) {
             Some(inputs) if inputs.are(plan, source, rules) => (inputs, true),
             _ => (ChainInputs::of(plan, source, rules), false),
         };
-        installed.written.rules.insert(chain, inputs);
+        if let Some(entry) = installed.written.rules.of(chain) {
+            *entry = Some(inputs);
+        }
         written
+    }
+}
+
+/// What the chains of sources were written from, by slot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SourceChains {
+    egress: Vec<Option<ChainInputs>>,
+    icc: Vec<Option<ChainInputs>>,
+}
+
+impl SourceChains {
+    /// The entry of `chain`, a source's chain.
+    fn of(&mut self, chain: Chain) -> Option<&mut Option<ChainInputs>> {
+        let (chains, slot) = match chain {
+            Chain::Egress(slot) => (&mut self.egress, slot),
+            Chain::Icc(slot) => (&mut self.icc, slot),
+            _ => return None,
+        };
+        if chains.len() <= slot {
+            chains.resize_with(slot + 1, || None);
+        }
+        chains.get_mut(slot)
     }
 }
 
@@ -1413,73 +1589,376 @@ impl ElementSet {
     }
 }
 
-/// The elements of the sets of an update, by set.
-#[derive(Default)]
-struct Elements(HashMap<ElementSet, Vec<Element>>);
+/// What `source`, in slot `slot`, puts into the sets. `networks` tells whether each network
+/// of the plan's bridges is monitored; the bridge table's sets get nothing without bridges.
+fn source_elements(
+    plan: &Plan,
+    source: &Source,
+    slot: usize,
+    options: Options,
+    networks: &HashMap<&str, bool>,
+    out: &mut Vec<(ElementSet, Element)>,
+) {
+    let address = source.address;
+    let egress = if address.is_ipv4() {
+        NamedSet::Egress4
+    } else {
+        NamedSet::Egress6
+    };
+    out.push((
+        egress.into(),
+        Element::of(&[Part::Address(address)]).with_verdict(Verdict::Goto(Chain::Egress(slot))),
+    ));
+    if options.dns_query_queue.is_some() && address.is_ipv4() && source.domains.is_some() {
+        out.push((
+            NamedSet::NameLimited.into(),
+            Element::of(&[Part::Address(address)]),
+        ));
+    }
+    let port = source.port.known();
+    if let Some(port) = port {
+        let port = || Element::of(&[Part::Ifname(&port.name)]);
+        let open = match source.connection_limit {
+            ConnectionLimit::Default => options.connection_limit,
+            ConnectionLimit::Unlimited => None,
+            ConnectionLimit::At(value) => Some(value),
+        };
+        for (rate, value) in [(false, open), (true, source.new_connection_rate)] {
+            if let Some(value) = value {
+                let limit = Limit {
+                    rate,
+                    value,
+                    monitor: source.monitor,
+                };
+                out.push((ElementSet::Ports(limit), port()));
+            }
+        }
+        if source.quarantined && !source.monitor {
+            out.push((ElementSet::Quarantined, port()));
+        }
+    }
+    if !networks.is_empty() {
+        bridge_table_elements(plan, source, slot, options, networks, out);
+    }
+}
 
-impl Elements {
-    /// Add elements to `set`.
-    fn fill(&mut self, set: impl Into<ElementSet>, elements: impl Iterator<Item = Element>) {
-        self.0.entry(set.into()).or_default().extend(elements);
+/// What `source` puts into the sets of the bridge table, see [`source_elements`].
+fn bridge_table_elements(
+    plan: &Plan,
+    source: &Source,
+    slot: usize,
+    options: Options,
+    networks: &HashMap<&str, bool>,
+    out: &mut Vec<(ElementSet, Element)>,
+) {
+    let address = source.address;
+    if let (Some(&monitor), Some(port)) =
+        (networks.get(source.network.as_str()), source.port.known())
+    {
+        let set = if monitor {
+            NamedSet::MonitoredPorts
+        } else {
+            NamedSet::EnforcedPorts
+        };
+        out.push((set.into(), Element::of(&[Part::Ifname(&port.name)])));
+    }
+    if !address.is_ipv4() {
+        return;
+    }
+    let Some(key) = SourceKey::of(source) else {
+        return;
+    };
+    let verdict = if icc_chain_needed(plan, source, options) {
+        Verdict::Goto(Chain::Icc(slot))
+    } else {
+        Verdict::Accept
+    };
+    // ARP may only announce the container's own address and MAC, or no address at all
+    // (0.0.0.0, a probe for whether an address is in use).
+    let unspecified = IpAddr::from([0, 0, 0, 0]);
+    match key {
+        // A raw socket is enough to send with another container's address and MAC, but
+        // not from its port.
+        SourceKey::Port(port, mac, address) => {
+            out.push((
+                NamedSet::SourcesByPort.into(),
+                Element::of(&[Part::Ifname(port), Part::Address(address), Part::Mac(mac)])
+                    .with_verdict(verdict),
+            ));
+            for address in [address, unspecified] {
+                out.push((
+                    NamedSet::ArpByPort.into(),
+                    Element::of(&[
+                        Part::Ifname(port),
+                        Part::Mac(mac),
+                        Part::Mac(mac),
+                        Part::Address(address),
+                    ]),
+                ));
+            }
+        }
+        SourceKey::Mac(mac, address) => {
+            out.push((
+                NamedSet::SourcesByMac.into(),
+                Element::of(&[Part::Address(address), Part::Mac(mac)]).with_verdict(verdict),
+            ));
+            for address in [address, unspecified] {
+                out.push((
+                    NamedSet::ArpByMac.into(),
+                    Element::of(&[Part::Mac(mac), Part::Mac(mac), Part::Address(address)]),
+                ));
+            }
+        }
+        SourceKey::Address(address) => {
+            out.push((
+                NamedSet::SourcesByAddress.into(),
+                Element::of(&[Part::Address(address)]).with_verdict(verdict),
+            ));
+            out.push((
+                NamedSet::ArpByAddress.into(),
+                Element::of(&[Part::Address(address)]),
+            ));
+        }
+    }
+}
+
+/// What the plan's bridges put into the sets.
+fn bridge_elements(bridges: &[ManagedBridge], out: &mut Vec<(ElementSet, Element)>) {
+    for bridge in bridges {
+        let element = Element::of(&[Part::Ifname(&bridge.name)]);
+        out.push((NamedSet::InetBridges.into(), element));
+        out.push((NamedSet::BridgeBridges.into(), element));
+        let (inet, bridge_table) = if bridge.monitor {
+            (None, NamedSet::MonitoredBridges)
+        } else {
+            (
+                Some(NamedSet::InetEnforcedBridges),
+                NamedSet::EnforcedBridges,
+            )
+        };
+        out.extend(inet.map(|set| (set.into(), element)));
+        out.push((bridge_table.into(), element));
+    }
+}
+
+/// The sets' elements, as what each source and the bridges put in, and how many put in
+/// each: an update takes in what the sources that changed put in or took out, and adds and
+/// deletes the elements that came or went, without going through the others'.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SetElements {
+    /// How many put each element of each set in.
+    counts: BTreeMap<ElementSet, BTreeMap<Element, u32>>,
+    /// What each source put in, by address.
+    sources: HashMap<IpAddr, Vec<(ElementSet, Element)>, FastHash>,
+    /// What the bridges put in.
+    bridges: Vec<(ElementSet, Element)>,
+}
+
+/// The elements an update adds (`true`) and deletes (`false`), by set.
+type ElementChanges = BTreeMap<ElementSet, BTreeMap<Element, bool>>;
+
+impl SetElements {
+    /// Take in what the sources of `plan` (in the slots `slots`, in its order) and its
+    /// bridges put in now. Returns the elements that came and went.
+    fn update(&mut self, plan: &Plan, options: Options, slots: &[usize]) -> ElementChanges {
+        let mut changes = ElementChanges::new();
+        let networks: HashMap<&str, bool> = plan
+            .bridges
+            .iter()
+            .map(|bridge| (bridge.network.as_str(), bridge.monitor))
+            .collect();
+        let mut now = Vec::new();
+        for (source, slot) in plan.sources.iter().zip(slots) {
+            now.clear();
+            source_elements(plan, source, *slot, options, &networks, &mut now);
+            if let Some(before) = self.sources.get_mut(&source.address) {
+                if *before != now {
+                    for (set, element) in before.drain(..) {
+                        Self::remove(&mut self.counts, &mut changes, set, element);
+                    }
+                    for (set, element) in &now {
+                        Self::add(&mut self.counts, &mut changes, *set, *element);
+                    }
+                    before.extend_from_slice(&now);
+                }
+            } else {
+                for (set, element) in &now {
+                    Self::add(&mut self.counts, &mut changes, *set, *element);
+                }
+                self.sources.insert(source.address, now.clone());
+            }
+        }
+        // Every source of the plan is in by now: any more are gone.
+        if self.sources.len() > plan.sources.len() {
+            let present: HashSet<IpAddr, FastHash> =
+                plan.sources.iter().map(|source| source.address).collect();
+            let counts = &mut self.counts;
+            self.sources.retain(|address, before| {
+                let kept = present.contains(address);
+                if !kept {
+                    for (set, element) in before.drain(..) {
+                        Self::remove(counts, &mut changes, set, element);
+                    }
+                }
+                kept
+            });
+        }
+        now.clear();
+        bridge_elements(&plan.bridges, &mut now);
+        if self.bridges != now {
+            for (set, element) in std::mem::take(&mut self.bridges) {
+                Self::remove(&mut self.counts, &mut changes, set, element);
+            }
+            for (set, element) in &now {
+                Self::add(&mut self.counts, &mut changes, *set, *element);
+            }
+            self.bridges = now;
+        }
+        changes
     }
 
-    /// Change the sets from the elements an update wrote before (`previous`, none when they
-    /// aren't known, and the sets are emptied and filled again) to these: delete what's gone
-    /// and add what's new, in the same transaction, so that lookups of the others never
-    /// miss. A map element whose verdict changed is deleted and added again.
-    fn render(&self, out: &mut Batch, previous: Option<&HashMap<ElementSet, Vec<Element>>>) {
-        let mut sets: Vec<ElementSet> = NamedSet::ALL
-            .into_iter()
-            .map(ElementSet::Named)
-            .chain([ElementSet::Quarantined])
-            .collect();
-        let mut ports: Vec<ElementSet> = self
-            .0
+    fn add(
+        counts: &mut BTreeMap<ElementSet, BTreeMap<Element, u32>>,
+        changes: &mut ElementChanges,
+        set: ElementSet,
+        element: Element,
+    ) {
+        let count = counts.entry(set).or_default().entry(element).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            Self::changed(changes, set, element, true);
+        }
+    }
+
+    fn remove(
+        counts: &mut BTreeMap<ElementSet, BTreeMap<Element, u32>>,
+        changes: &mut ElementChanges,
+        set: ElementSet,
+        element: Element,
+    ) {
+        let Some(elements) = counts.get_mut(&set) else {
+            return;
+        };
+        let Some(count) = elements.get_mut(&element) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            elements.remove(&element);
+            if elements.is_empty() {
+                counts.remove(&set);
+            }
+            Self::changed(changes, set, element, false);
+        }
+    }
+
+    /// Note that `element` came (`added`) or went; one that went and came back in the same
+    /// update didn't change.
+    fn changed(changes: &mut ElementChanges, set: ElementSet, element: Element, added: bool) {
+        let elements = changes.entry(set).or_default();
+        if elements.get(&element) == Some(&!added) {
+            elements.remove(&element);
+            if elements.is_empty() {
+                changes.remove(&set);
+            }
+        } else {
+            elements.insert(element, added);
+        }
+    }
+
+    fn holds(&self, set: impl Into<ElementSet>) -> bool {
+        self.counts.contains_key(&set.into())
+    }
+
+    /// The limits some port is under, in order.
+    fn limits(&self) -> Vec<Limit> {
+        self.counts
             .keys()
-            .filter(|set| matches!(set, ElementSet::Ports(_)))
-            .copied()
-            .collect();
-        ports.sort_unstable();
-        sets.extend(ports);
-        let mut old_sorted = Vec::new();
-        let mut new_sorted = Vec::new();
-        for set in sets {
-            let new = self.0.get(&set).map_or(&[][..], Vec::as_slice);
-            let old = previous.map(|previous| previous.get(&set).map_or(&[][..], Vec::as_slice));
-            if old == Some(new) {
+            .filter_map(|set| match set {
+                ElementSet::Ports(limit) => Some(*limit),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Write the elements: all of them, after emptying every set (`changes` is `None`), or
+    /// what came and went. A map element whose verdict changed is deleted and added again.
+    /// The ports sets of limits nobody is under anymore are deleted along with their
+    /// elements.
+    fn render(&self, out: &mut Batch, changes: Option<&ElementChanges>) {
+        let Some(changes) = changes else {
+            let sets = NamedSet::ALL
+                .into_iter()
+                .map(ElementSet::Named)
+                .chain([ElementSet::Quarantined])
+                .chain(self.limits().into_iter().map(ElementSet::Ports));
+            for set in sets {
+                let decl = set.declaration();
+                out.push(Command::FlushSet(decl.clone()));
+                render_added(
+                    out,
+                    decl,
+                    self.counts
+                        .get(&set)
+                        .map(|elements| elements.keys().copied().collect())
+                        .unwrap_or_default(),
+                );
+            }
+            return;
+        };
+        for (set, elements) in changes {
+            if matches!(set, ElementSet::Ports(_)) && !self.holds(*set) {
                 continue;
             }
             let decl = set.declaration();
-            let Some(old) = old else {
-                out.push(Command::FlushSet(decl.clone()));
-                render_added(out, decl, new.to_vec());
-                continue;
-            };
-            old_sorted.clear();
-            old_sorted.extend_from_slice(old);
-            old_sorted.sort_unstable();
-            old_sorted.dedup();
-            new_sorted.clear();
-            new_sorted.extend_from_slice(new);
-            new_sorted.sort_unstable();
-            new_sorted.dedup();
-            // An element is there once, however many sources have it.
-            let mut deleted: Vec<Element> = old_sorted
+            let mut deleted: Vec<Element> = elements
                 .iter()
-                .filter(|element| new_sorted.binary_search(element).is_err())
-                .copied()
+                .filter(|(_, added)| !**added)
+                .map(|(element, _)| *element)
                 .collect();
+            // An element is there once, whatever its verdicts were.
             deleted.dedup_by(|a, b| a.key() == b.key());
             if !deleted.is_empty() {
                 out.push(Command::DeleteElements(decl.clone(), deleted));
             }
-            let added = new_sorted
-                .iter()
-                .filter(|element| old_sorted.binary_search(element).is_err())
-                .copied()
-                .collect();
-            render_added(out, decl, added);
+            render_added(
+                out,
+                decl,
+                elements
+                    .iter()
+                    .filter(|(_, added)| **added)
+                    .map(|(element, _)| *element)
+                    .collect(),
+            );
         }
+    }
+}
+
+/// What the rules of the chains written from the plan as a whole depend on: they're only
+/// rendered again when this changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct FixedView {
+    bridges: Vec<ManagedBridge>,
+    /// The limits some port is under, in order.
+    limits: Vec<Limit>,
+    /// The sets that hold anything.
+    filled: Vec<NamedSet>,
+}
+
+impl FixedView {
+    fn of(plan: &Plan, elements: &SetElements) -> Self {
+        Self {
+            bridges: plan.bridges.clone(),
+            limits: elements.limits(),
+            filled: NamedSet::ALL
+                .into_iter()
+                .filter(|set| elements.holds(*set))
+                .collect(),
+        }
+    }
+
+    fn holds(&self, set: NamedSet) -> bool {
+        self.filled.contains(&set)
     }
 }
 
@@ -1487,26 +1966,37 @@ impl Elements {
 /// update to the next, so that its chains keep their names, and only those whose rules
 /// changed are written again; a new source takes the lowest free slot.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Slots(BTreeMap<IpAddr, usize>);
+struct Slots(HashMap<IpAddr, usize, FastHash>);
 
 impl Slots {
     fn assign(plan: &Plan, previous: &Self) -> Self {
-        let mut slots = BTreeMap::new();
-        let mut taken = BTreeSet::new();
+        let mut slots = HashMap::with_capacity_and_hasher(plan.sources.len(), FastHash::default());
+        // Whether each slot is taken.
+        let mut taken: Vec<bool> = Vec::with_capacity(plan.sources.len());
         for source in &plan.sources {
-            if let Some(&slot) = previous.0.get(&source.address)
-                && taken.insert(slot)
+            let Some(&slot) = previous.0.get(&source.address) else {
+                continue;
+            };
+            if taken.len() <= slot {
+                taken.resize(slot + 1, false);
+            }
+            if let Some(entry) = taken.get_mut(slot)
+                && !*entry
             {
+                *entry = true;
                 slots.insert(source.address, slot);
             }
         }
-        let mut free = (0..).filter(|slot| !taken.contains(slot));
+        let mut free = 0;
         for source in &plan.sources {
-            if !slots.contains_key(&source.address)
-                && let Some(slot) = free.next()
-            {
-                slots.insert(source.address, slot);
+            if slots.contains_key(&source.address) {
+                continue;
             }
+            while taken.get(free).copied().unwrap_or(false) {
+                free += 1;
+            }
+            slots.insert(source.address, free);
+            free += 1;
         }
         Self(slots)
     }
@@ -1518,16 +2008,9 @@ impl Slots {
 }
 
 /// Send traffic from containers through their egress chains, from `base`.
-fn render_egress_dispatch(
-    out: &mut Batch,
-    plan: &Plan,
-    options: Options,
-    base: Chain,
-    slots: &Slots,
-    elements: &mut Elements,
-) {
-    render_link_local_ip(out, plan, options, base);
-    render_dns_names(out, plan, options, base, elements);
+fn render_egress_dispatch(out: &mut Batch, view: &FixedView, options: Options, base: Chain) {
+    render_link_local_ip(out, &view.bridges, options, base);
+    render_dns_names(out, view, options, base);
     // The bridge table checked where established traffic comes from. Related traffic (ICMP
     // errors about a connection) is checked in the source's chain, see `render_related`.
     out.rule(
@@ -1537,33 +2020,16 @@ fn render_egress_dispatch(
             ACCEPT,
         ],
     );
-    for (key, is_family, map) in [
-        (
-            &[Key::IpSaddr][..],
-            IpAddr::is_ipv4 as fn(&IpAddr) -> bool,
-            NamedSet::Egress4,
-        ),
-        (&[Key::Ip6Saddr][..], IpAddr::is_ipv6, NamedSet::Egress6),
+    for (key, map) in [
+        (&[Key::IpSaddr][..], NamedSet::Egress4),
+        (&[Key::Ip6Saddr][..], NamedSet::Egress6),
     ] {
-        let mut entries = plan
-            .sources
-            .iter()
-            .filter(|source| is_family(&source.address))
-            .map(|source| {
-                Element::of(&[Part::Address(source.address)])
-                    .with_verdict(Verdict::Goto(Chain::Egress(slots.of(source))))
-            })
-            .peekable();
-        if entries.peek().is_none() {
+        if !view.holds(map) {
             continue;
-        }
-        // Filled once, from the forward chain; the input chain uses the same map.
-        if base == Chain::Base(Table::Inet) {
-            elements.fill(map, entries);
         }
         // Only from a managed bridge: a container's address arriving from anywhere else
         // isn't the container, and its traffic mustn't count against the container (or
-        // get it quarantined).
+        // get it quarantined). The forward and input chains use the same map.
         out.rule(
             base,
             vec![
@@ -1577,7 +2043,7 @@ fn render_egress_dispatch(
     }
     // Unknown or spoofed sources of enforced networks; the bridge table already reported
     // them.
-    if plan.bridges.iter().any(|bridge| !bridge.monitor) {
+    if view.bridges.iter().any(|bridge| !bridge.monitor) {
         out.rule(
             base,
             vec![
@@ -1617,26 +2083,11 @@ fn render_related(out: &mut Batch, chain: Chain, address: IpAddr) {
 /// handshake). A checked query comes back marked: an allowed one continues through the rules
 /// as any other, a denied one is rejected, so the lookup fails at once. The queue has no
 /// bypass: while Portcullis isn't reading it, such lookups fail.
-fn render_dns_names(
-    out: &mut Batch,
-    plan: &Plan,
-    options: Options,
-    base: Chain,
-    elements: &mut Elements,
-) {
+fn render_dns_names(out: &mut Batch, view: &FixedView, options: Options, base: Chain) {
     let Some(queue) = options.dns_query_queue else {
         return;
     };
-    let mut limited = plan
-        .sources
-        .iter()
-        .filter(|source| source.address.is_ipv4() && source.domains.is_some())
-        .map(|source| Element::of(&[Part::Address(source.address)]))
-        .peekable();
-    if limited.peek().is_some() {
-        if base == Chain::Base(Table::Inet) {
-            elements.fill(NamedSet::NameLimited, limited);
-        }
+    if view.holds(NamedSet::NameLimited) {
         for protocol in [Protocol::Tcp, Protocol::Udp] {
             out.rule(
                 base,
@@ -1687,19 +2138,21 @@ fn render_objects(
     plan: &Plan,
     options: Options,
     previous: &Installed,
-    slots: &Slots,
-    previous_host_addresses: &mut HashMap<String, String>,
+    slots: &[usize],
+    limits: &[Limit],
+    previous_host_addresses: &mut HashMap<SetId, Vec<IpAddr>>,
     declared: &mut Declarations,
-    elements: &mut Elements,
 ) -> Installed {
     let mut installed = Installed::default();
+    // Collected, then sorted at once.
+    let mut chains = Vec::with_capacity(plan.sources.len() * 2 + 10);
+    let mut sets = Vec::with_capacity(plan.host_sets.len() * 2 + limits.len() * 2);
     // Written by `render_chain`, if their rules changed. Containers are only managed by
     // their IPv4 address on the bridge; see the IPv6 limitation.
-    for source in &plan.sources {
-        let slot = slots.of(source);
-        installed.chains.insert(Chain::Egress(slot).object());
+    for (source, &slot) in plan.sources.iter().zip(slots) {
+        chains.push(Chain::Egress(slot));
         if source.address.is_ipv4() && icc_chain_needed(plan, source, options) {
-            installed.chains.insert(Chain::Icc(slot).object());
+            chains.push(Chain::Icc(slot));
         }
     }
     let limited = (!plan.bridges.is_empty())
@@ -1718,46 +2171,35 @@ fn render_objects(
         .flatten();
     for chain in limited.chain(arp_checks).chain(name_checks) {
         declared.declare(out, Declaration::Chain(chain));
-        installed.chains.insert(chain.object());
+        chains.push(chain);
     }
-    let limits = limits(plan, options);
-    for limit in limits.keys() {
-        let decl = limit.set();
-        installed.sets.insert(Object {
-            table: decl.table,
-            name: decl.name.to_string(),
+    for &limit in limits {
+        sets.push(SetId::Limit {
+            rate: limit.rate,
+            value: limit.value,
         });
-        declared.declare(out, Declaration::Set(decl));
+        declared.declare(out, Declaration::Set(limit.set()));
     }
-    for (limit, ports) in limits {
-        let decl = limit.ports();
-        installed.sets.insert(Object {
-            table: decl.table,
-            name: decl.name.to_string(),
-        });
-        declared.declare(out, Declaration::Set(decl));
-        elements.fill(
-            ElementSet::Ports(limit),
-            ports
-                .into_iter()
-                .map(|port| Element::of(&[Part::Ifname(port)])),
-        );
+    for &limit in limits {
+        sets.push(SetId::LimitPorts(limit));
+        declared.declare(out, Declaration::Set(limit.ports()));
     }
-    let mut listed = String::new();
     for set in &plan.host_sets {
         let mut host_set = HostSetUpdate {
             previous,
             previous_addresses: previous_host_addresses,
             installed: &mut installed,
-            listed: &mut listed,
+            sets: &mut sets,
         };
         if set.used_v4 {
-            host_set.render(out, set, SET_PREFIX_V4, || set.v4());
+            host_set.render(out, set, false, || set.v4());
         }
         if set.used_v6 {
-            host_set.render(out, set, SET_PREFIX_V6, || set.v6());
+            host_set.render(out, set, true, || set.v6());
         }
     }
+    installed.chains = chains.into_iter().collect();
+    installed.sets = sets.into_iter().collect();
     installed
 }
 
@@ -1784,13 +2226,7 @@ fn icc_chain_needed(plan: &Plan, source: &Source, options: Options) -> bool {
 /// VLAN-tagged ones, are never accepted on enforced bridges: the receiving container's
 /// kernel could unwrap a VLAN tag (even VLAN ID 0) past every check here, and Portcullis
 /// doesn't manage IPv6.
-fn render_bridge_dispatch(
-    out: &mut Batch,
-    plan: &Plan,
-    options: Options,
-    slots: &Slots,
-    elements: &mut Elements,
-) {
+fn render_bridge_dispatch(out: &mut Batch, view: &FixedView, options: Options) {
     let base = Chain::Base(Table::Bridge);
     out.rule(
         base,
@@ -1803,11 +2239,11 @@ fn render_bridge_dispatch(
             ACCEPT,
         ],
     );
-    render_limits(out, plan, options);
-    render_arp_check(out, plan, options);
-    render_known_sources(out, plan, options, base, slots, elements);
+    render_limits(out, &view.limits, options);
+    render_arp_check(out, &view.bridges, options);
+    render_known_sources(out, view, base);
     for monitor in [true, false] {
-        if !plan.bridges.iter().any(|bridge| bridge.monitor == monitor) {
+        if !view.bridges.iter().any(|bridge| bridge.monitor == monitor) {
             continue;
         }
         let queue = if monitor {
@@ -1815,7 +2251,7 @@ fn render_bridge_dispatch(
         } else {
             options.source_queue
         };
-        render_unknown_sources(out, plan, options, monitor, queue, elements);
+        render_unknown_sources(out, view, options, monitor, queue);
     }
 }
 
@@ -1825,7 +2261,7 @@ fn render_bridge_dispatch(
 /// data after the ARP body, would reach containers ARP goes to whatever their ICC rules
 /// say. Denied as a frame enforced networks don't carry. Checked in a chain of its own,
 /// which other frames skip with one rule.
-fn render_arp_check(out: &mut Batch, plan: &Plan, options: Options) {
+fn render_arp_check(out: &mut Batch, managed: &[ManagedBridge], options: Options) {
     let malformed = || {
         [
             vec![Expr::not(Key::ArpHtype, Value::Number(1))],
@@ -1866,7 +2302,7 @@ fn render_arp_check(out: &mut Batch, plan: &Plan, options: Options) {
         (false, NamedSet::EnforcedBridges),
         (true, NamedSet::MonitoredBridges),
     ] {
-        if !plan.bridges.iter().any(|bridge| bridge.monitor == monitor) {
+        if !managed.iter().any(|bridge| bridge.monitor == monitor) {
             continue;
         }
         let chain = Chain::ArpCheck { monitor };
@@ -1893,11 +2329,10 @@ fn render_arp_check(out: &mut Batch, plan: &Plan, options: Options) {
 /// accepted: their source isn't a managed container's own address, MAC and port.
 fn render_unknown_sources(
     out: &mut Batch,
-    plan: &Plan,
+    view: &FixedView,
     options: Options,
     monitor: bool,
     queue: Option<u16>,
-    elements: &mut Elements,
 ) {
     let base = Chain::Base(Table::Bridge);
     let (bridges, ports) = if monitor {
@@ -1921,34 +2356,35 @@ fn render_unknown_sources(
         );
     }
     // From a managed container's port, but not with its own address and MAC: denied at once.
-    let networks: BTreeSet<&str> = plan
-        .bridges
-        .iter()
-        .filter(|bridge| bridge.monitor == monitor)
-        .map(|bridge| bridge.network.as_str())
-        .collect();
-    let mut known = plan
-        .sources
-        .iter()
-        .filter(|source| networks.contains(source.network.as_str()))
-        .filter_map(|source| source.port.known())
-        .map(|port| Element::of(&[Part::Ifname(&port.name)]))
-        .peekable();
-    if known.peek().is_some() {
-        elements.fill(ports, known);
-        render_denied_frames(
-            out,
-            options,
-            monitor,
-            &[on_bridges(), Expr::lookup(&[Key::Iifname], ports.name())],
-            "source",
-        );
+    // With a hold, only once Portcullis has looked at it: a frame the rules miss while an
+    // update is being committed can be the container's own after all, and is replayed.
+    if view.holds(ports) {
+        let from_ports = || vec![on_bridges(), Expr::lookup(&[Key::Iifname], ports.name())];
+        let mut selector = from_ports();
+        if queue.is_some() {
+            // Beyond a rate, such as a container flooding with spoofed sources, they aren't
+            // held: that would fill the queue that holds the first packets of new containers.
+            let mut over = from_ports();
+            over.extend([
+                Expr::Limit {
+                    rate: HELD_FROM_MANAGED_PORTS_RATE,
+                    burst: Some(HELD_FROM_MANAGED_PORTS_RATE),
+                    over: true,
+                },
+                Expr::SetMark(HOLD_CHECKED_MARK),
+            ]);
+            out.rule(base, over);
+            selector.push(Expr::cmp(Key::Mark, Value::Mark(HOLD_CHECKED_MARK)));
+        }
+        render_denied_frames(out, options, monitor, &selector, "source");
     }
     if let Some(queue) = queue {
         // A port no managed container has (yet): most likely a container that just started,
         // or that got the address of a removed one, and that Portcullis hasn't applied rules
         // for. Hold the packet until Portcullis knows the container; if the source stays
         // unknown, it is denied (or in monitor mode reported) above once the hold expires.
+        // From a managed container's port, Portcullis decides at once: the container's own
+        // frame is replayed, anything else comes back marked to be denied above.
         // In monitor mode the queue fails open.
         for ether_type in [Value::EtherIp, Value::EtherArp] {
             out.rule(
@@ -2015,40 +2451,12 @@ impl Limit {
     }
 }
 
-/// Containers by the limits they are under, by their bridge ports. Containers whose port
-/// isn't known aren't limited.
-fn limits(plan: &Plan, options: Options) -> BTreeMap<Limit, BTreeSet<&str>> {
-    let mut limits: BTreeMap<Limit, BTreeSet<&str>> = BTreeMap::new();
-    for source in &plan.sources {
-        let Some(port) = source.port.known() else {
-            continue;
-        };
-        let open = match source.connection_limit {
-            ConnectionLimit::Default => options.connection_limit,
-            ConnectionLimit::Unlimited => None,
-            ConnectionLimit::At(value) => Some(value),
-        };
-        let found = [(false, open), (true, source.new_connection_rate)];
-        for (rate, value) in found {
-            if let Some(value) = value {
-                let limit = Limit {
-                    rate,
-                    value,
-                    monitor: source.monitor,
-                };
-                limits.entry(limit).or_default().insert(&port.name);
-            }
-        }
-    }
-    limits
-}
-
 /// Quarantined containers get nowhere. Containers over a limit get no new connections:
 /// a container opening connections without end would otherwise fill the host's connection
 /// tracking table, which every container shares, and new connections of all of them would
 /// fail. Both are matched by bridge port, which a container can't borrow, before its
 /// address is checked.
-fn render_limits(out: &mut Batch, plan: &Plan, options: Options) {
+fn render_limits(out: &mut Batch, limits: &[Limit], options: Options) {
     let base = Chain::Base(Table::Bridge);
     for chain in [base, Chain::BridgeInput] {
         out.rule(
@@ -2059,7 +2467,7 @@ fn render_limits(out: &mut Batch, plan: &Plan, options: Options) {
             ],
         );
     }
-    for limit in limits(plan, options).into_keys() {
+    for &limit in limits {
         let stateful = if limit.rate {
             Stateful::RateOver(limit.value)
         } else {
@@ -2103,12 +2511,12 @@ fn render_limits(out: &mut Batch, plan: &Plan, options: Options) {
 /// likes. No container has a reason to send them; they are denied where the bridge hands
 /// them over. LLDP (and STP, where enabled) skips even that hook, see
 /// `render_link_local_ip`.
-fn render_link_local(out: &mut Batch, plan: &Plan, options: Options) {
+fn render_link_local(out: &mut Batch, managed: &[ManagedBridge], options: Options) {
     for (monitor, bridges) in [
         (false, NamedSet::EnforcedBridges),
         (true, NamedSet::MonitoredBridges),
     ] {
-        if !plan.bridges.iter().any(|bridge| bridge.monitor == monitor) {
+        if !managed.iter().any(|bridge| bridge.monitor == monitor) {
             continue;
         }
         decide(
@@ -2129,10 +2537,9 @@ fn render_link_local(out: &mut Batch, plan: &Plan, options: Options) {
 /// container would accept it. IPv4 passed from one container to another must therefore be
 /// addressed to the network itself, or be broadcast or multicast (which the ICC rules
 /// check). The bridge's forward hook can only drop.
-fn render_bridged_destinations(out: &mut Batch, plan: &Plan, options: Options) {
+fn render_bridged_destinations(out: &mut Batch, bridges: &[ManagedBridge], options: Options) {
     let chain = Chain::BridgeForward;
-    for bridge in plan
-        .bridges
+    for bridge in bridges
         .iter()
         .filter(|bridge| bridge.subnet.addr().is_ipv4())
     {
@@ -2170,11 +2577,11 @@ fn link_local_group() -> Expr {
 /// bridge hook (LLDP, and STP where enabled). Nothing legitimate sends IP that way, from
 /// anywhere, so it is denied on every interface. Reported as denied while any network is
 /// enforced, as would-be-denied while all are monitored.
-fn render_link_local_ip(out: &mut Batch, plan: &Plan, options: Options, base: Chain) {
-    if plan.bridges.is_empty() {
+fn render_link_local_ip(out: &mut Batch, bridges: &[ManagedBridge], options: Options, base: Chain) {
+    if bridges.is_empty() {
         return;
     }
-    let monitor = plan.bridges.iter().all(|bridge| bridge.monitor);
+    let monitor = bridges.iter().all(|bridge| bridge.monitor);
     for (ipv6, key) in [(false, LogKey::Ipv4), (true, LogKey::Ipv6)] {
         let mut outcome = Outcome::deny(options, monitor, "frame").dropped();
         outcome.key = key;
@@ -2243,87 +2650,34 @@ impl<'a> SourceKey<'a> {
 
 /// Send frames from managed containers' own port, MAC and address to their ICC rules, and
 /// accept their ARP.
-fn render_known_sources(
-    out: &mut Batch,
-    plan: &Plan,
-    options: Options,
-    base: Chain,
-    slots: &Slots,
-    elements: &mut Elements,
-) {
-    let verdict = |source: &Source| {
-        if icc_chain_needed(plan, source, options) {
-            Verdict::Goto(Chain::Icc(slots.of(source)))
-        } else {
-            Verdict::Accept
-        }
-    };
-    let keys = || {
-        plan.sources
-            .iter()
-            .filter(|source| source.address.is_ipv4())
-            .filter_map(|source| Some((source, SourceKey::of(source)?)))
-    };
+fn render_known_sources(out: &mut Batch, view: &FixedView, base: Chain) {
     // A raw socket is enough to send with another container's address and MAC, but not
     // from its port.
     render_dispatch(
         out,
-        elements,
+        view,
         base,
         &[Key::Iifname, Key::IpSaddr, Key::EtherSaddr],
         NamedSet::SourcesByPort,
-        keys().filter_map(|(source, key)| match key {
-            SourceKey::Port(port, mac, address) => Some(
-                Element::of(&[Part::Ifname(port), Part::Address(address), Part::Mac(mac)])
-                    .with_verdict(verdict(source)),
-            ),
-            _ => None,
-        }),
     );
     render_dispatch(
         out,
-        elements,
+        view,
         base,
         &[Key::IpSaddr, Key::EtherSaddr],
         NamedSet::SourcesByMac,
-        keys().filter_map(|(source, key)| match key {
-            SourceKey::Mac(mac, address) => Some(
-                Element::of(&[Part::Address(address), Part::Mac(mac)])
-                    .with_verdict(verdict(source)),
-            ),
-            _ => None,
-        }),
     );
-    render_dispatch(
-        out,
-        elements,
-        base,
-        &[Key::IpSaddr],
-        NamedSet::SourcesByAddress,
-        keys().filter_map(|(source, key)| match key {
-            SourceKey::Address(address) => {
-                Some(Element::of(&[Part::Address(address)]).with_verdict(verdict(source)))
-            }
-            _ => None,
-        }),
-    );
-    render_known_arp(out, plan, base, elements);
+    render_dispatch(out, view, base, &[Key::IpSaddr], NamedSet::SourcesByAddress);
+    render_known_arp(out, view, base);
 }
 
 /// Accept ARP of managed containers announcing themselves.
-fn render_known_arp(out: &mut Batch, plan: &Plan, base: Chain, elements: &mut Elements) {
-    let keys = || {
-        plan.sources
-            .iter()
-            .filter(|source| source.address.is_ipv4())
-            .filter_map(SourceKey::of)
-    };
+fn render_known_arp(out: &mut Batch, view: &FixedView, base: Chain) {
     // ARP may only announce the container's own address and MAC, or no address at all
-    // (0.0.0.0, a probe for whether an address is in use).
-    let unspecified = IpAddr::from([0, 0, 0, 0]);
+    // (0.0.0.0, a probe for whether an address is in use); see `source_elements`.
     render_dispatch(
         out,
-        elements,
+        view,
         base,
         &[
             Key::Iifname,
@@ -2332,67 +2686,29 @@ fn render_known_arp(out: &mut Batch, plan: &Plan, base: Chain, elements: &mut El
             Key::ArpSaddrIp,
         ],
         NamedSet::ArpByPort,
-        keys()
-            .flat_map(|key| match key {
-                SourceKey::Port(port, mac, address) => [address, unspecified].map(|address| {
-                    Some(Element::of(&[
-                        Part::Ifname(port),
-                        Part::Mac(mac),
-                        Part::Mac(mac),
-                        Part::Address(address),
-                    ]))
-                }),
-                _ => [None, None],
-            })
-            .flatten(),
     );
     render_dispatch(
         out,
-        elements,
+        view,
         base,
         &[Key::EtherSaddr, Key::ArpSaddrEther, Key::ArpSaddrIp],
         NamedSet::ArpByMac,
-        keys()
-            .flat_map(|key| match key {
-                SourceKey::Mac(mac, address) => [address, unspecified].map(|address| {
-                    Some(Element::of(&[
-                        Part::Mac(mac),
-                        Part::Mac(mac),
-                        Part::Address(address),
-                    ]))
-                }),
-                _ => [None, None],
-            })
-            .flatten(),
     );
-    render_dispatch(
-        out,
-        elements,
-        base,
-        &[Key::ArpSaddrIp],
-        NamedSet::ArpByAddress,
-        keys().filter_map(|key| match key {
-            SourceKey::Address(address) => Some(Element::of(&[Part::Address(address)])),
-            _ => None,
-        }),
-    );
+    render_dispatch(out, view, base, &[Key::ArpSaddrIp], NamedSet::ArpByAddress);
 }
 
-/// Fill `set` with `elements` and match `key` against it in `chain`: through it, for a
-/// verdict map, or accepting what it holds. Nothing is matched without elements.
+/// Match `key` against `set` in `chain`: through it, for a verdict map, or accepting what
+/// it holds. Nothing is matched while the set holds nothing.
 fn render_dispatch(
     out: &mut Batch,
-    elements_of: &mut Elements,
+    view: &FixedView,
     chain: Chain,
     key: &'static [Key],
     set: NamedSet,
-    elements: impl Iterator<Item = Element>,
 ) {
-    let mut elements = elements.peekable();
-    if elements.peek().is_none() {
+    if !view.holds(set) {
         return;
     }
-    elements_of.fill(set, elements);
     if set.is_map() {
         out.rule(
             chain,
@@ -2550,10 +2866,10 @@ fn render_added(out: &mut Batch, decl: SetDecl, elements: Vec<Element>) {
 struct HostSetUpdate<'a> {
     previous: &'a Installed,
     /// Taken out of `previous`, as they're moved to `installed`.
-    previous_addresses: &'a mut HashMap<String, String>,
+    previous_addresses: &'a mut HashMap<SetId, Vec<IpAddr>>,
     installed: &'a mut Installed,
-    /// Reused buffer for a set's addresses.
-    listed: &'a mut String,
+    /// The sets the update has.
+    sets: &'a mut Vec<SetId>,
 }
 
 impl HostSetUpdate<'_> {
@@ -2569,42 +2885,38 @@ impl HostSetUpdate<'_> {
     /// answers and Portcullis's own lookups renew its addresses in place meanwhile (see
     /// [`NftablesFirewall::update_host_addresses`]), so it holds them with the time they
     /// have left already.
-    fn render<I>(
-        &mut self,
-        out: &mut Batch,
-        set: &HostSet,
-        prefix: &'static str,
-        addresses: impl Fn() -> I,
-    ) where
+    fn render<I>(&mut self, out: &mut Batch, set: &HostSet, ipv6: bool, addresses: impl Fn() -> I)
+    where
         I: Iterator<Item = (IpAddr, Duration)>,
     {
-        let name = set.id.name(prefix).to_string();
-        let object = Object {
-            table: Table::Inet,
-            name: name.clone(),
-        };
-        self.listed.clear();
-        for (address, _) in addresses() {
-            let _ = write!(self.listed, "{address} ");
-        }
-        let listed = match self.previous_addresses.remove(&name) {
-            Some(written) if written == *self.listed && self.previous.sets.contains(&object) => {
+        let id = SetId::Host(set.id, ipv6);
+        let listed = match self.previous_addresses.remove(&id) {
+            Some(written)
+                if written
+                    .iter()
+                    .copied()
+                    .eq(addresses().map(|(address, _)| address))
+                    && self.previous.has_set(id) =>
+            {
                 written
             }
             _ => {
-                // Bounded in the kernel too: addresses are added from DNS answers between
-                // updates.
+                let name = set.id.name(host_set_prefix(ipv6)).to_string();
+                // Without a size, which the kernel would allocate room for up front (a
+                // hash table for 8192 addresses is 256 KiB): it grows the set's table as
+                // addresses come. How many a container gets for a hostname is bounded
+                // before they reach the kernel (`MAX_ADDRESSES_PER_HOST`).
                 let decl = SetDecl {
                     name: Cow::Owned(name.clone()),
                     flags: SetFlags {
                         dynamic: false,
                         timeout: true,
                     },
-                    size: Some(HOST_SET_SIZE),
+                    size: None,
                     ..SetDecl::set(
                         Table::Inet,
                         "",
-                        if prefix == SET_PREFIX_V6 {
+                        if ipv6 {
                             &[KeyType::Ipv6]
                         } else {
                             &[KeyType::Ipv4]
@@ -2619,24 +2931,24 @@ impl HostSetUpdate<'_> {
                         })
                         .collect()
                 };
-                if self.previous.kept && self.previous.sets.contains(&object) {
+                if self.previous.kept && self.previous.has_set(id) {
                     // Adding doesn't renew the addresses the set holds already: that's done
                     // once the update is in place.
                     render_added(out, decl, timed());
                     self.installed.renewals.push(Renewal {
-                        set: name.clone(),
-                        ipv6: prefix == SET_PREFIX_V6,
+                        set: name,
+                        ipv6,
                         addresses: addresses().collect(),
                     });
                 } else {
                     out.push(Command::FlushSet(decl.clone()));
                     render_added(out, decl, timed());
                 }
-                self.listed.clone()
+                addresses().map(|(address, _)| address).collect()
             }
         };
-        self.installed.written.host_addresses.insert(name, listed);
-        self.installed.sets.insert(object);
+        self.installed.written.host_addresses.insert(id, listed);
+        self.sets.push(id);
     }
 }
 
@@ -2687,11 +2999,6 @@ where
             .collect(),
     );
 }
-
-/// Room in a hostname set: the addresses a container may learn for a hostname, and those
-/// Portcullis resolves itself.
-#[allow(clippy::cast_possible_truncation)]
-const HOST_SET_SIZE: u32 = MAX_ADDRESSES_PER_HOST as u32 * 2;
 
 /// IPv4 and IPv6 ranges that aren't public, as prefixes.
 static PRIVATE: LazyLock<[Vec<IpNet>; 2]> = LazyLock::new(|| {
@@ -2769,11 +3076,11 @@ fn render_name_rule(
 /// connection's mark from it: cleared, the connection passes as any other; watched, only
 /// its client's packets that carry data still go to Portcullis; denied, its packets are
 /// dropped.
-fn render_name_check(out: &mut Batch, plan: &Plan, options: Options) {
+fn render_name_check(out: &mut Batch, bridges: &[ManagedBridge], options: Options) {
     let Some(checks) = options.name_checks else {
         return;
     };
-    if plan.bridges.is_empty() {
+    if bridges.is_empty() {
         return;
     }
     let bits = checks.marks;
@@ -3223,13 +3530,21 @@ impl NftRunner for NetlinkRunner {
             trace!(script = %batch, "putting rules in place");
         }
         let mut buffer = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
+        let started = Instant::now();
         let origins = Encoder::new(&mut buffer).batch(batch);
+        let encoded = started.elapsed();
         let result = self.send(&mut buffer, |message| {
             message
                 .and_then(|message| origins.get(message))
                 .and_then(|origin| batch.commands.get(*origin))
                 .map_or_else(|| "the batch".to_string(), short)
         });
+        debug!(
+            encode = ?encoded,
+            kernel = ?started.elapsed().saturating_sub(encoded),
+            bytes = buffer.len(),
+            "batch timings"
+        );
         // Most updates are small: the room a large one (the first) took isn't kept.
         if buffer.capacity() > KEPT_BUFFER {
             *buffer = Vec::new();
@@ -3313,9 +3628,434 @@ impl NftRunner for NetlinkRunner {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
     use crate::firewall::plan::HostSetId;
     use crate::firewall::test_support::{self, MockResolver};
+
+    /// Puts nothing anywhere: what an update costs Portcullis, without the kernel.
+    struct NullRunner;
+
+    impl NftRunner for NullRunner {
+        fn run(&self, _batch: &Batch) -> Result<(), FirewallError> {
+            Ok(())
+        }
+
+        fn run_encoded(&self, _batch: &mut [u8]) -> Result<(), FirewallError> {
+            Ok(())
+        }
+
+        fn installed(&self) -> Result<Option<Found>, FirewallError> {
+            Ok(None)
+        }
+
+        fn set_timeouts(
+            &self,
+            _sets: &[TimeoutSet<'_>],
+            _addresses: &[(IpAddr, Duration)],
+        ) -> Result<(), FirewallError> {
+            Ok(())
+        }
+    }
+
+    /// `count` containers as `e2e/latency.sh` starts them, on 10 networks, each with a port.
+    fn latency_state(count: usize) -> RuntimeState {
+        use crate::model::{
+            BridgePort, EgressRule, EgressTarget, IccAllowRule, IccMode, IccTarget,
+        };
+        use crate::pattern::NamePattern;
+        let mut state = RuntimeState::default();
+        for network in 0..10 {
+            test_support::add_network(
+                &mut state,
+                &format!("net{network}"),
+                &format!("10.{}.0.0/16", 200 + network),
+                &format!("10.{}.0.1", 200 + network),
+            );
+        }
+        let mut ports = HashMap::new();
+        for index in 0..count {
+            let network = index % 10;
+            let address = format!("10.{}.{}.{}", 200 + network, index / 250, 2 + index % 250);
+            let mut policy = test_support::policy(
+                IccMode::AllowListed,
+                vec![
+                    EgressRule {
+                        target: EgressTarget::IpCidr(test_support::net("198.51.100.3/32")),
+                        services: vec![test_support::tcp(443), test_support::tcp(80)],
+                    },
+                    EgressRule {
+                        target: EgressTarget::IpCidr(test_support::net("203.0.113.0/24")),
+                        services: vec![test_support::tcp(8000)],
+                    },
+                    EgressRule {
+                        target: EgressTarget::Hostname(NamePattern::host(&format!(
+                            "bg{index}.example.com"
+                        ))),
+                        services: vec![test_support::tcp(443)],
+                    },
+                ],
+            );
+            policy.icc_allow = vec![IccAllowRule {
+                target: IccTarget::Container(NamePattern::container(&format!(
+                    "bg{}",
+                    (index + 1) % count
+                ))),
+                services: vec![test_support::tcp(5432)],
+            }];
+            test_support::add_container(
+                &mut state,
+                &format!("{index:064x}"),
+                &format!("bg{index}"),
+                &[(&format!("net{network}"), &address, &[])],
+                policy,
+            );
+            ports.insert(
+                test_support::ip(&address),
+                BridgePort {
+                    name: format!("veth{index:07x}"),
+                    index: u32::try_from(1000 + index).expect("index"),
+                },
+            );
+        }
+        state.set_ports(ports, HashSet::new());
+        state
+    }
+
+    /// `latency_state(count)`, and every third container also has an IPv6 address, from the
+    /// same port: two sources put that port into the sets of ports.
+    fn dual_stack_state(count: usize) -> RuntimeState {
+        use crate::model::{BridgePort, RuntimeStateAction};
+        let mut all = latency_state(count);
+        all.apply_action(RuntimeStateAction::UpsertNetwork {
+            network: crate::model::Network {
+                id: "net6".into(),
+                name: "net6".to_string(),
+                subnet: test_support::net("fd00:6::/64"),
+                gateway: Some(test_support::ip("fd00:6::1")),
+                ipv6: true,
+                bridge: "br-net6".to_string(),
+                monitor: false,
+            },
+        });
+        let mut dual: HashMap<IpAddr, BridgePort> = HashMap::new();
+        let containers: Vec<_> = all.containers().values().cloned().collect();
+        for (index, mut container) in containers.into_iter().enumerate() {
+            if index % 3 != 0 {
+                continue;
+            }
+            let Some(port) = container.attachments.first().and_then(|attachment| {
+                all.port(attachment.ip_address)
+                    .known()
+                    .map(|port| (*port).clone())
+            }) else {
+                continue;
+            };
+            let address = test_support::ip(&format!("fd00:6::{:x}", index + 2));
+            container.attachments.push(crate::model::NetworkAttachment {
+                network_id: "net6".into(),
+                ip_address: address,
+                mac_address: None,
+                aliases: Vec::new(),
+            });
+            dual.insert(address, port);
+            all.apply_action(RuntimeStateAction::CreateContainer {
+                container: Box::new(container),
+            });
+        }
+        let mut known: HashMap<IpAddr, BridgePort> = all
+            .containers()
+            .values()
+            .flat_map(|container| &container.attachments)
+            .filter_map(|attachment| {
+                all.port(attachment.ip_address)
+                    .known()
+                    .map(|port| (attachment.ip_address, (*port).clone()))
+            })
+            .collect();
+        known.extend(dual);
+        all.set_ports(known, HashSet::new());
+        all
+    }
+
+    /// One random change of `state`, to container `id` (as `all` has it) or to all of them;
+    /// `next(n)` is a random number below `n`. Returns whether monitor mode is to change.
+    fn change_at_random(
+        state: &mut RuntimeState,
+        all: &RuntimeState,
+        id: &crate::model::ContainerId,
+        ports: &HashMap<IpAddr, crate::model::BridgePort>,
+        next: &mut impl FnMut(usize) -> usize,
+    ) -> bool {
+        use crate::model::{ConnectionLimit, RuntimeStateAction};
+        match next(6) {
+            0 => {
+                state.apply_action(RuntimeStateAction::RemoveContainer {
+                    container_id: id.clone(),
+                });
+            }
+            1 => {
+                if let Some(container) = all.containers().get(id) {
+                    let mut container = container.clone();
+                    container.policy.connection_limit = match next(3) {
+                        0 => ConnectionLimit::Default,
+                        1 => ConnectionLimit::Unlimited,
+                        _ => ConnectionLimit::At(50 + u32::try_from(next(2)).expect("n")),
+                    };
+                    container.policy.new_connection_rate = (next(2) == 0).then_some(20);
+                    if next(2) == 0 {
+                        container.policy.domains = Some(Vec::new());
+                    }
+                    state.apply_action(RuntimeStateAction::CreateContainer {
+                        container: Box::new(container),
+                    });
+                }
+            }
+            2 => {
+                let known = ports
+                    .iter()
+                    .filter(|_| next(4) != 0)
+                    .map(|(address, port)| (*address, port.clone()))
+                    .collect();
+                state.set_ports(known, HashSet::new());
+            }
+            3 => return true,
+            4 => {
+                state.quarantine(id);
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Set elements kept from update to update (`SetElements::update`) are those built from
+    /// scratch for each plan, and the changes each update writes take the sets from what the
+    /// last one wrote to them: over random steps of containers coming and going, ports
+    /// becoming known, monitor mode, limits and quarantine.
+    #[test]
+    fn keeps_set_elements_as_they_would_be_from_scratch() {
+        use crate::model::BridgePort;
+        let options = Options {
+            connection_limit: Some(100),
+            dns_query_queue: Some(9),
+            ..OPTIONS
+        };
+        let all = dual_stack_state(40);
+        let ids: Vec<_> = all.containers().keys().cloned().collect();
+        let ports: HashMap<IpAddr, BridgePort> = all
+            .containers()
+            .values()
+            .flat_map(|container| &container.attachments)
+            .filter_map(|attachment| match all.port(attachment.ip_address) {
+                crate::model::PortState::Known(port) => Some((attachment.ip_address, port.clone())),
+                _ => None,
+            })
+            .collect();
+        let mut random = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |below: usize| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            usize::try_from(random % below as u64).expect("below")
+        };
+        let mut state = all.clone();
+        let mut monitor_all = false;
+        let mut slots = Slots::default();
+        let mut kept = SetElements::default();
+        // What the sets hold, as the changes written leave them.
+        let mut sets: BTreeMap<ElementSet, BTreeSet<Element>> = BTreeMap::new();
+        // Whether an element was put in by more than one source at some step.
+        let mut shared = false;
+        for step in 0..400 {
+            let id = &ids[next(ids.len())];
+            monitor_all ^= change_at_random(&mut state, &all, id, &ports, &mut next);
+            let plan = Plan::build(&state, &mut MockResolver::default(), &[], monitor_all);
+            slots = Slots::assign(&plan, &slots);
+            let slot_of: Vec<usize> = plan.sources.iter().map(|source| slots.of(source)).collect();
+            let changes = kept.update(&plan, options, &slot_of);
+            for (set, elements) in &changes {
+                let held = sets.entry(*set).or_default();
+                for (element, added) in elements {
+                    if *added {
+                        assert!(
+                            held.insert(*element),
+                            "step {step}: added twice: {element:?}"
+                        );
+                    } else {
+                        assert!(
+                            held.remove(element),
+                            "step {step}: deleted, absent: {element:?}"
+                        );
+                    }
+                }
+            }
+            sets.retain(|_, held| !held.is_empty());
+            let mut scratch = SetElements::default();
+            scratch.update(&plan, options, &slot_of);
+            assert_eq!(kept.counts, scratch.counts, "step {step}");
+            let counted: BTreeMap<ElementSet, BTreeSet<Element>> = kept
+                .counts
+                .iter()
+                .map(|(set, elements)| (*set, elements.keys().copied().collect()))
+                .collect();
+            assert_eq!(sets, counted, "step {step}");
+            shared |= kept
+                .counts
+                .values()
+                .any(|elements| elements.values().any(|count| *count > 1));
+        }
+        assert!(shared, "no element was put in by two sources");
+    }
+
+    /// How long an update that adds a container to `count` takes, without the kernel, as
+    /// `Applier::apply` makes it: finding the ports among the host's interfaces (the new
+    /// container's namespace ID asked for, the others known); and the owners of addresses
+    /// updated, their file started; planning and rendering; up to the batch, with the
+    /// directory told what to expect and the owners file written; and up to letting held
+    /// packets through, with the directory updated. Planning alone is timed apart.
+    /// `cargo test --release measure_ -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a test"]
+    fn measure_updates_that_add_a_container() {
+        use std::cell::Cell;
+        let median = |times: &mut Vec<Duration>| {
+            times.sort_unstable();
+            times[times.len() / 2]
+        };
+        let directory =
+            std::env::temp_dir().join(format!("portcullis-measure-{}", std::process::id()));
+        for count in [50, 300] {
+            let (mut state, links) = latency_state_with_links(count + 1);
+            let mut without = state.clone();
+            let last = format!("{count:064x}");
+            without.apply_action(crate::model::RuntimeStateAction::RemoveContainer {
+                container_id: last.into(),
+            });
+            let firewall = NftablesFirewall::new(NullRunner, OPTIONS);
+            let sources = crate::directory::Directory::default();
+            let mut owners = crate::owners::Owners::load(directory.join("owners")).expect("owners");
+            let writer = crate::owners::OwnersWriter::spawn();
+            let mut known = HashMap::default();
+            let mut resolver = MockResolver::default();
+            let (rendered, sent, released) = (Cell::new(None), Cell::new(None), Cell::new(None));
+            let mut apply = |state: &mut RuntimeState, started: Instant| {
+                let found = crate::rtnetlink::match_ports(
+                    state,
+                    &links,
+                    &mut known,
+                    |path: &std::path::Path| {
+                        Ok(path
+                            .file_name()
+                            .and_then(|name| name.to_str()?.parse().ok()))
+                    },
+                );
+                state.set_ports(found.ports, found.absent);
+                let matched = started.elapsed();
+                let _ = owners.update(state);
+                writer.start(&mut owners);
+                let owned = started.elapsed();
+                firewall
+                    .apply_with(
+                        state,
+                        &mut resolver,
+                        &[],
+                        false,
+                        |plan| {
+                            rendered.set(Some(started.elapsed()));
+                            writer.wait();
+                            sources.expect(plan);
+                            sent.set(Some(started.elapsed()));
+                        },
+                        |plan| {
+                            sources.update_then(plan, || {
+                                released.set(Some(started.elapsed()));
+                            });
+                        },
+                    )
+                    .expect("apply");
+                [matched, owned]
+            };
+            apply(&mut without, Instant::now());
+            let mut times: [Vec<Duration>; 6] = Default::default();
+            for _ in 0..200 {
+                let started = Instant::now();
+                let plan = Plan::build(&state, &mut MockResolver::default(), &[], false);
+                times[0].push(started.elapsed());
+                drop(plan);
+                let [matched, owned] = apply(&mut state, Instant::now());
+                times[1].push(matched);
+                times[2].push(owned);
+                for (times, at) in times[3..].iter_mut().zip([&rendered, &sent, &released]) {
+                    times.push(at.take().expect("called"));
+                }
+                apply(&mut without, Instant::now());
+            }
+            let [plans, ports, owned, renders, batches, releases] = &mut times;
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!(
+                    "{count} containers, adding one (medians): plan {:?}; from the start: \
+                     ports {:?}, owners {:?}, rendered {:?}, to the batch {:?}, \
+                     to the release {:?}\n",
+                    median(plans),
+                    median(ports),
+                    median(owned),
+                    median(renders),
+                    median(batches),
+                    median(releases),
+                ),
+            );
+        }
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// [`latency_state`] with each container in a namespace of its own, and the host's
+    /// interfaces: a bridge per network, and each container's port on it.
+    fn latency_state_with_links(count: usize) -> (RuntimeState, Vec<crate::rtnetlink::Link>) {
+        use crate::rtnetlink::Link;
+        let mut state = latency_state(count);
+        let mut links: Vec<Link> = state
+            .networks()
+            .values()
+            .enumerate()
+            .map(|(index, network)| Link {
+                index: u32::try_from(10 + index).expect("index"),
+                name: network.bridge.clone(),
+                ..Link::default()
+            })
+            .collect();
+        let bridges: HashMap<crate::model::NetworkId, u32> = state
+            .networks()
+            .values()
+            .zip(&links)
+            .map(|(network, link)| (network.id.clone(), link.index))
+            .collect();
+        let containers: Vec<_> = state.containers().values().cloned().collect();
+        for mut container in containers {
+            let index = usize::from_str_radix(&container.id, 16).expect("index");
+            let namespace = i32::try_from(index).expect("namespace");
+            container.sandbox = Some(format!("/run/docker/netns/{namespace}"));
+            let port = match state.port(container.attachments[0].ip_address) {
+                crate::model::PortState::Known(port) => port.clone(),
+                _ => unreachable!("every container has a port"),
+            };
+            links.push(Link {
+                index: port.index,
+                name: port.name,
+                master: Some(bridges[&container.attachments[0].network_id]),
+                peer_namespace: Some(namespace),
+                peer_index: Some(2),
+                veth: true,
+                ..Link::default()
+            });
+            state.apply_action(crate::model::RuntimeStateAction::CreateContainer {
+                container: Box::new(container),
+            });
+        }
+        links.sort_unstable_by_key(|link| link.index);
+        (state, links)
+    }
 
     const OPTIONS: Options = Options {
         deny: DenyAction::Drop,
@@ -3609,7 +4349,7 @@ add chain bridge portcullis arp_check_monitor
                 "add rule bridge portcullis prerouting meta ibrname != @bridges accept".into(),
                 "add map bridge portcullis sources_by_mac { type ipv4_addr . ether_addr : verdict; elements = { 172.18.0.2 . 02:42:ac:12:00:02 : goto icc0 }; }".into(), "add rule bridge portcullis prerouting ip saddr . ether saddr vmap @sources_by_mac".into(),
                 // ARP may only announce the container's own address and MAC.
-                "add set bridge portcullis arp_by_mac { type ether_addr . ether_addr . ipv4_addr; elements = { 02:42:ac:12:00:02 . 02:42:ac:12:00:02 . 172.18.0.2, 02:42:ac:12:00:02 . 02:42:ac:12:00:02 . 0.0.0.0 }; }".into(), "add rule bridge portcullis prerouting ether saddr . arp saddr ether . arp saddr ip @arp_by_mac accept".into(),
+                "add set bridge portcullis arp_by_mac { type ether_addr . ether_addr . ipv4_addr; elements = { 02:42:ac:12:00:02 . 02:42:ac:12:00:02 . 0.0.0.0, 02:42:ac:12:00:02 . 02:42:ac:12:00:02 . 172.18.0.2 }; }".into(), "add rule bridge portcullis prerouting ether saddr . arp saddr ether . arp saddr ip @arp_by_mac accept".into(),
                 // Everything else is denied: IPv4 and ARP as a source that isn't the
                 // sender's, other frames (IPv6, VLAN tags) as frames.
                 denied_frames("meta ibrname @enforced_bridges", 'd'),
@@ -3915,23 +4655,143 @@ add chain bridge portcullis arp_check_monitor
     }
 
     #[test]
-    fn deletes_an_element_two_sources_had_once() {
+    fn deletes_a_limit_once_no_rule_uses_it() {
+        use crate::model::{BridgePort, ConnectionLimit};
+        let firewall = NftablesFirewall::new(RecordingRunner::default(), OPTIONS);
+        let mut resolver = MockResolver::default();
+        let mut state = test_support::icc_state();
+        let mut web = state.containers().get("abc").cloned().expect("web");
+        web.policy.connection_limit = ConnectionLimit::At(100);
+        state.apply_action(crate::model::RuntimeStateAction::CreateContainer {
+            container: Box::new(web.clone()),
+        });
+        state.set_ports(
+            HashMap::from([(
+                test_support::ip("172.18.0.2"),
+                BridgePort {
+                    name: "veth-web".into(),
+                    index: 7,
+                },
+            )]),
+            HashSet::new(),
+        );
+        firewall
+            .apply(&state, &mut resolver, &[], false)
+            .expect("apply");
+        web.policy.connection_limit = ConnectionLimit::Unlimited;
+        state.apply_action(crate::model::RuntimeStateAction::CreateContainer {
+            container: Box::new(web),
+        });
+        firewall
+            .apply(&state, &mut resolver, &[], false)
+            .expect("apply");
+        let scripts = firewall.runner.scripts.lock().expect("lock");
+        let last = scripts.last().expect("script");
+        let deleted = last
+            .find("delete set bridge portcullis conns100")
+            .expect("deleted");
+        let unused = last
+            .find("flush chain bridge portcullis prerouting")
+            .expect("rewritten");
+        assert!(unused < deleted, "{last}");
+    }
+
+    #[test]
+    fn keeps_the_count_of_a_limit_its_ports_move_to_monitor_mode_under() {
+        use crate::model::{BridgePort, ConnectionLimit};
+        let firewall = NftablesFirewall::new(RecordingRunner::default(), OPTIONS);
+        let mut resolver = MockResolver::default();
+        let mut state = test_support::icc_state();
+        let mut web = state.containers().get("abc").cloned().expect("web");
+        web.policy.connection_limit = ConnectionLimit::At(100);
+        state.apply_action(crate::model::RuntimeStateAction::CreateContainer {
+            container: Box::new(web),
+        });
+        state.set_ports(
+            HashMap::from([(
+                test_support::ip("172.18.0.2"),
+                BridgePort {
+                    name: "veth-web".into(),
+                    index: 7,
+                },
+            )]),
+            HashSet::new(),
+        );
+        firewall
+            .apply(&state, &mut resolver, &[], false)
+            .expect("apply");
+        // The same limit, now in monitor mode: counted in the same set, which stays.
+        firewall
+            .apply(&state, &mut resolver, &[], true)
+            .expect("apply");
+        let scripts = firewall.runner.scripts.lock().expect("lock");
+        let last = scripts.last().expect("script");
+        assert!(
+            !last.contains("delete set bridge portcullis conns100"),
+            "{last}"
+        );
+        assert!(
+            last.contains("delete set bridge portcullis ports_conns100\n"),
+            "{last}"
+        );
+    }
+
+    #[test]
+    fn spreads_the_addresses_of_a_network_over_the_low_bits_of_their_hashes() {
+        use std::hash::BuildHasher as _;
+        let hasher = FastHash::default();
+        for network in ["172.18.0.0", "10.200.0.0"] {
+            let base = u32::from(network.parse::<std::net::Ipv4Addr>().expect("network"));
+            let buckets: HashSet<u64> = (0..2000)
+                .map(|offset| {
+                    let address = IpAddr::from(std::net::Ipv4Addr::from(base + offset));
+                    hasher.hash_one(address) & 0xfff
+                })
+                .collect();
+            // 2000 addresses in 4096 buckets: about 1590 distinct ones if spread evenly.
+            assert!(buckets.len() > 1400, "{network}: {} buckets", buckets.len());
+        }
+    }
+
+    #[test]
+    fn deletes_an_element_once_nothing_puts_it_in() {
         let port = Element::of(&[Part::Ifname("veth1")]);
         let set = ElementSet::Named(NamedSet::EnforcedPorts);
-        let previous = HashMap::from([(set, vec![port, port])]);
-        let mut batch = Batch::default();
-        Elements::default().render(&mut batch, Some(&previous));
+        let mut counts = BTreeMap::new();
+        let mut changes = ElementChanges::new();
+        // Two sources put it in: added once.
+        SetElements::add(&mut counts, &mut changes, set, port);
+        SetElements::add(&mut counts, &mut changes, set, port);
         assert_eq!(
-            batch.to_string(),
-            "delete element bridge portcullis enforced_ports { \"veth1\" }\n"
+            changes,
+            BTreeMap::from([(set, BTreeMap::from([(port, true)]))])
         );
+        let elements = SetElements {
+            counts: counts.clone(),
+            ..SetElements::default()
+        };
         let mut batch = Batch::default();
-        let mut elements = Elements::default();
-        elements.fill(set, [port, port].into_iter());
-        elements.render(&mut batch, Some(&HashMap::new()));
+        elements.render(&mut batch, Some(&changes));
         assert_eq!(
             batch.to_string(),
             "add set bridge portcullis enforced_ports { type ifname; elements = { \"veth1\" }; }\n"
+        );
+        // One takes it out: still there.
+        let mut changes = ElementChanges::new();
+        SetElements::remove(&mut counts, &mut changes, set, port);
+        assert!(changes.is_empty());
+        // Taken out and put back in the same update: nothing to write.
+        SetElements::remove(&mut counts, &mut changes, set, port);
+        SetElements::add(&mut counts, &mut changes, set, port);
+        assert!(changes.is_empty());
+        // The last one takes it out: deleted.
+        SetElements::remove(&mut counts, &mut changes, set, port);
+        assert!(counts.is_empty());
+        let mut batch = Batch::default();
+        SetElements::default().render(&mut batch, Some(&changes));
+        assert_eq!(
+            batch.to_string(),
+            "delete element bridge portcullis enforced_ports { \"veth1\" }\n"
         );
     }
 
@@ -4112,7 +4972,7 @@ add chain bridge portcullis arp_check_monitor
         let set = format!("inet portcullis {name}");
         assert!(
             first.contains(&format!(
-                "flush set {set}\nadd set {set} {{ type ipv4_addr; flags timeout; size 8192; elements = {{ 1.1.1.1 timeout 3600s }}; }}\n"
+                "flush set {set}\nadd set {set} {{ type ipv4_addr; flags timeout; elements = {{ 1.1.1.1 timeout 3600s }}; }}\n"
             )),
             "{first}"
         );
@@ -4120,7 +4980,7 @@ add chain bridge portcullis arp_check_monitor
         assert!(!same.contains(&set), "{same}");
         assert!(
             changed.contains(&format!(
-                "flush set {set}\nadd set {set} {{ type ipv4_addr; flags timeout; size 8192; elements = {{ 1.1.1.1 timeout 3600s, 1.0.0.1 timeout 3600s }}; }}\n"
+                "flush set {set}\nadd set {set} {{ type ipv4_addr; flags timeout; elements = {{ 1.1.1.1 timeout 3600s, 1.0.0.1 timeout 3600s }}; }}\n"
             )),
             "{changed}"
         );
@@ -4158,7 +5018,7 @@ add chain bridge portcullis arp_check_monitor
         let apply = |state: &RuntimeState, answers: &mut Answers| {
             let mut before = false;
             let update = firewall
-                .apply_with(state, answers, &[], false, |_| before = true)
+                .apply_with(state, answers, &[], false, |_| before = true, |_| {})
                 .expect("apply");
             assert_eq!(before, update.changed);
             update.changed
@@ -4324,9 +5184,19 @@ add chain bridge portcullis arp_check_monitor
         // ARP may only announce web's own address and MAC, from its port.
         assert_lines(
             &script,
-            &["add set bridge portcullis arp_by_port { type ifname . ether_addr . ether_addr . ipv4_addr; elements = { \"veth0a1b2c3\" . 02:42:ac:12:00:02 . 02:42:ac:12:00:02 . 172.18.0.2, \"veth0a1b2c3\" . 02:42:ac:12:00:02 . 02:42:ac:12:00:02 . 0.0.0.0 }; }".into(), "add rule bridge portcullis prerouting iifname . ether saddr . arp saddr ether . arp saddr ip @arp_by_port accept".into()],
+            &["add set bridge portcullis arp_by_port { type ifname . ether_addr . ether_addr . ipv4_addr; elements = { \"veth0a1b2c3\" . 02:42:ac:12:00:02 . 02:42:ac:12:00:02 . 0.0.0.0, \"veth0a1b2c3\" . 02:42:ac:12:00:02 . 02:42:ac:12:00:02 . 172.18.0.2 }; }".into(), "add rule bridge portcullis prerouting iifname . ether saddr . arp saddr ether . arp saddr ip @arp_by_port accept".into()],
         );
-        // Anything else from web's port is denied at once, not held.
+        // Without a hold, anything else from web's port is denied at once.
+        assert!(
+            script.contains(&denied_frames(
+                "meta ibrname @enforced_bridges iifname @enforced_ports",
+                'd',
+            )),
+            "{script}"
+        );
+        // With one, it is held first: a frame the rules miss while an update is being
+        // committed may be web's own. Portcullis replays it marked as looked at, and the
+        // rules deny it at once if they still don't take it for web's.
         let options = Options {
             source_queue: Some(9),
             ..OPTIONS
@@ -4336,13 +5206,22 @@ add chain bridge portcullis arp_check_monitor
             &script,
             &["add set bridge portcullis enforced_ports { type ifname; elements = { \"veth0a1b2c3\" }; }".into()],
         );
-        let known_port = denied_frames(
+        let unchecked = denied_frames(
             "meta ibrname @enforced_bridges iifname @enforced_ports",
+            'd',
+        );
+        assert!(!script.contains(&unchecked), "{script}");
+        let known_port = denied_frames(
+            "meta ibrname @enforced_bridges iifname @enforced_ports meta mark 0x70630007",
             'd',
         );
         let held = "add rule bridge portcullis prerouting meta ibrname @enforced_bridges ether type ip queue num 9";
         let position = |text: &str| script.find(text).unwrap_or(usize::MAX);
         assert!(position(&known_port) < position(held), "{script}");
+        // Beyond a rate, they are marked to be denied at once: a container flooding with
+        // spoofed sources would otherwise fill the queue that holds new containers' packets.
+        let flood = "add rule bridge portcullis prerouting meta ibrname @enforced_bridges iifname @enforced_ports limit rate over 100/second burst 100 packets meta mark set 0x70630007\n";
+        assert!(position(flood) < position(&known_port), "{script}");
         // Unless it was held before, and its hold ran out before Portcullis knew the port:
         // that isn't taken for spoofing.
         let expired = denied_frames_as(
@@ -4616,11 +5495,11 @@ add chain bridge portcullis arp_check_monitor
             .filter(|line| line.starts_with("add set inet portcullis pc_h4_"));
         assert_eq!(
             declarations
-                .filter(|line| line.ends_with("size 8192; }"))
+                .filter(|line| line.ends_with("flags timeout; }"))
                 .count(),
             2
         );
-        assert!(script.contains("{ type ipv4_addr; flags timeout; size 8192; }"));
+        assert!(script.contains("{ type ipv4_addr; flags timeout; }"));
         assert!(script.contains("; elements = { 1.1.1.1 timeout 3600s }; }\n"));
         assert_eq!(script.matches("ct original ip daddr @pc_h4_").count(), 2);
         // no IPv6 source references the host, so no IPv6 set is created
@@ -4785,6 +5664,8 @@ add chain bridge portcullis arp_check_monitor
         found: Mutex<Option<Found>>,
         /// Batches fail while they contain this.
         failing: Mutex<Option<String>>,
+        /// Batches given to the kernel, taken or not.
+        attempts: std::sync::atomic::AtomicUsize,
         /// What the next batch makes appear, as if it created the tables.
         creates: Mutex<Option<Found>>,
     }
@@ -4806,6 +5687,8 @@ add chain bridge portcullis arp_check_monitor
 
     impl NftRunner for RecordingRunner {
         fn run(&self, batch: &Batch) -> Result<(), FirewallError> {
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let script = batch.to_string();
             let failing = self.failing.lock().expect("lock");
             if failing
@@ -4929,6 +5812,82 @@ add chain bridge portcullis arp_check_monitor
         }
     }
 
+    /// What `apply_with` calls, with how many batches the kernel had been given (taken or
+    /// not) at the time.
+    #[derive(Debug, PartialEq)]
+    enum Call {
+        Before(usize),
+        InPlace(usize),
+    }
+
+    /// `apply_with` on `firewall`, recording its calls of `before` and `in_place` in `calls`.
+    fn apply_recording(
+        firewall: &NftablesFirewall<RecordingRunner>,
+        state: &RuntimeState,
+        resolver: &mut MockResolver,
+        calls: &Mutex<Vec<Call>>,
+    ) -> Result<Update, FirewallError> {
+        let attempts = || {
+            firewall
+                .runner
+                .attempts
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let record = |call| calls.lock().expect("lock").push(call);
+        firewall.apply_with(
+            state,
+            resolver,
+            &[],
+            false,
+            |_| record(Call::Before(attempts())),
+            |_| record(Call::InPlace(attempts())),
+        )
+    }
+
+    /// `before` is called once per update, before its batch goes to the kernel (also when
+    /// it is refused), and packets held for an update's rules are let through (`in_place`)
+    /// once the kernel took them, and only then: never for rules refused. Neither is called
+    /// for an update that changes nothing.
+    #[test]
+    fn takes_the_rules_as_in_place_only_once_the_kernel_has_them() {
+        use Call::{Before, InPlace};
+        let firewall = NftablesFirewall::new(RecordingRunner::default(), OPTIONS);
+        let mut resolver = MockResolver::default();
+        let calls = Mutex::new(Vec::new());
+        let state = test_support::icc_state();
+        apply_recording(&firewall, &state, &mut resolver, &calls).expect("apply");
+        assert_eq!(*calls.lock().expect("lock"), [Before(0), InPlace(1)]);
+        // Nothing changed: nothing put in place.
+        apply_recording(&firewall, &state, &mut resolver, &calls).expect("apply");
+        assert_eq!(*calls.lock().expect("lock"), [Before(0), InPlace(1)]);
+        // Refused: the rules in place are the earlier ones.
+        *firewall.runner.failing.lock().expect("lock") = Some("add rule".into());
+        let hostname = test_support::hostname_state();
+        apply_recording(&firewall, &hostname, &mut resolver, &calls).expect_err("refused");
+        assert_eq!(
+            *calls.lock().expect("lock"),
+            [Before(0), InPlace(1), Before(1)]
+        );
+        *firewall.runner.failing.lock().expect("lock") = None;
+        apply_recording(&firewall, &hostname, &mut resolver, &calls).expect("apply");
+        assert_eq!(
+            *calls.lock().expect("lock"),
+            [Before(0), InPlace(1), Before(1), Before(2), InPlace(3)]
+        );
+
+        // Rules found in place that the update can't change are replaced: `before` once,
+        // ahead of the first try, and `in_place` once, after the replacement is in.
+        let runner = RecordingRunner::with_tables(previous_run());
+        *runner.failing.lock().expect("lock") = Some("delete chain inet portcullis egress7".into());
+        let firewall = NftablesFirewall::new(runner, OPTIONS);
+        firewall.restore().expect("restore");
+        let calls = Mutex::new(Vec::new());
+        apply_recording(&firewall, &hostname, &mut resolver, &calls).expect("apply");
+        assert_eq!(calls.into_inner().expect("lock"), [Before(0), InPlace(2)]);
+        let scripts = firewall.runner.scripts.lock().expect("lock");
+        assert!(scripts.len() == 1 && scripts[0].contains("delete table inet portcullis"));
+    }
+
     #[test]
     fn replaces_rules_found_in_place_that_updates_cant_change() {
         let runner = RecordingRunner::with_tables(previous_run());
@@ -4956,7 +5915,7 @@ add chain bridge portcullis arp_check_monitor
     fn lists_installed_chains_and_sets() {
         let installed = Installed::of(previous_run());
         assert_eq!(
-            installed.chains,
+            installed.leftovers.chains,
             BTreeSet::from([
                 object(Table::Inet, "egress0"),
                 object(Table::Inet, "egress7"),
@@ -4965,7 +5924,7 @@ add chain bridge portcullis arp_check_monitor
             ])
         );
         assert_eq!(
-            installed.sets,
+            installed.leftovers.sets,
             BTreeSet::from([
                 object(Table::Inet, "pc_h4_00000000000000aa"),
                 object(Table::Bridge, "conns16384"),
@@ -5048,7 +6007,7 @@ add chain bridge portcullis arp_check_monitor
              add set inet portcullis {name} {{ type ipv4_addr; elements = {{ 1.1.1.1 timeout 3600s }}; }}\n"
         );
         let added = format!(
-            "add set inet portcullis {name} {{ type ipv4_addr; flags timeout; size 8192; elements = {{ 1.1.1.1 timeout 3600s }}; }}\n"
+            "add set inet portcullis {name} {{ type ipv4_addr; flags timeout; elements = {{ 1.1.1.1 timeout 3600s }}; }}\n"
         );
         let flushed = format!("flush set inet portcullis {name}\n{added}");
 

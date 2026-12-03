@@ -230,8 +230,8 @@ fn connection_event(
         }
         _ => {
             if let Some(info) = event.source.and_then(|source| directory.attributed(source)) {
-                event.container = Some(info.container);
-                event.network = Some(info.network);
+                event.container = Some(info.container.clone());
+                event.network = Some(info.network.clone());
             }
         }
     }
@@ -240,8 +240,9 @@ fn connection_event(
     };
     match (reason, &payload) {
         (Reason::Icc, _) => {
-            event.destination_container =
-                directory.attributed(destination).map(|info| info.container);
+            event.destination_container = directory
+                .attributed(destination)
+                .map(|info| info.container.clone());
         }
         (Reason::Dns, Payload::Ipv4(ip)) => event.query = query_name(ip),
         (Reason::Egress, _) => {
@@ -266,20 +267,21 @@ fn rule_domain(
     source: IpAddr,
     destination: IpAddr,
 ) -> Option<String> {
-    let container = directory.attributed(source)?.container;
+    let source_info = directory.attributed(source)?;
+    let container = &source_info.container;
     let rule_hosts = directory.rule_hosts(source);
     let hosts = hosts.lock().unwrap_or_else(PoisonError::into_inner);
     let now = Instant::now();
     rule_hosts
         .into_iter()
-        .find(|(host, hold)| hosts.allows(&container, host, destination, *hold, now))
+        .find(|(host, hold)| hosts.allows(container, host, destination, *hold, now))
         .map(|(host, _)| host)
 }
 
 /// The container that sent a frame, by the bridge port it came in on, with its address.
 /// Its address and MAC may be borrowed, its port can't. Only a container whose port isn't
 /// known is recognised by its MAC.
-fn sender(packet: &LoggedPacket, directory: &Directory) -> Option<(IpAddr, SourceInfo)> {
+fn sender(packet: &LoggedPacket, directory: &Directory) -> Option<(IpAddr, Arc<SourceInfo>)> {
     // The bridge table logs the port as the input interface; the inet table, with
     // `br_netfilter`, as the physical input interface.
     let port = packet.physindev.or(packet.indev);
@@ -297,7 +299,7 @@ fn attribute_sender(
     event: &mut Connection,
     packet: &LoggedPacket,
     directory: &Directory,
-) -> Option<(IpAddr, SourceInfo)> {
+) -> Option<(IpAddr, Arc<SourceInfo>)> {
     let sender = sender(packet, directory);
     if let Some((_, info)) = &sender {
         event.container = Some(info.container.clone());
@@ -340,7 +342,7 @@ fn attribute_spoofed(
 /// Whether a packet with a source that isn't `sender`'s was forged (see
 /// [`Connection::forged`]), and what it claimed.
 fn spoofed(
-    sender: Option<&(IpAddr, SourceInfo)>,
+    sender: Option<&(IpAddr, Arc<SourceInfo>)>,
     claimed: Option<IpAddr>,
     packet: &LoggedPacket,
     payload: &Payload<'_>,
@@ -478,7 +480,7 @@ mod tests {
             false,
         );
         let directory = Directory::default();
-        directory.update(&plan);
+        directory.update(&std::sync::Arc::new(plan.clone()));
         let hosts = Arc::new(Mutex::new(HostAddresses::new(
             SystemUpstreamResolver,
             Duration::from_secs(3600),
@@ -611,7 +613,7 @@ mod tests {
             false,
         );
         let directory = Directory::default();
-        directory.update(&plan);
+        directory.update(&std::sync::Arc::new(plan.clone()));
         let hosts: SharedHosts = Arc::new(Mutex::new(HostAddresses::new(
             SystemUpstreamResolver,
             Duration::from_secs(3600),
@@ -711,7 +713,7 @@ mod tests {
         );
         let plan = Plan::build(&state, &mut MockResolver::default(), &[], false);
         let (directory, hosts) = setup();
-        directory.update(&plan);
+        directory.update(&std::sync::Arc::new(plan.clone()));
         (directory, hosts)
     }
 
@@ -725,7 +727,7 @@ mod tests {
         );
         let plan = Plan::build(&state, &mut MockResolver::default(), &[], false);
         let (directory, hosts) = setup();
-        directory.update(&plan);
+        directory.update(&std::sync::Arc::new(plan.clone()));
         let mut packet = logged("pc:d:source", tcp([172, 18, 0, 2], [1, 1, 1, 1], 80));
         packet.indev = Some(99);
         packet.hwaddr = test_support::mac_of("172.18.0.2");
@@ -785,7 +787,7 @@ mod tests {
         );
         let plan = Plan::build(&state, &mut MockResolver::default(), &[], false);
         let (directory, hosts) = setup();
-        directory.update(&plan);
+        directory.update(&std::sync::Arc::new(plan.clone()));
         let from_db = |prefix: &str, source: [u8; 4]| {
             let mut packet = logged(prefix, tcp(source, [192, 168, 1, 2], 44300));
             packet.indev = Some(20);
