@@ -127,6 +127,8 @@ fn attributes(attributes: &[u8], skip: &[u16]) -> String {
 #[allow(clippy::too_many_lines)]
 fn snapshot() -> Vec<String> {
     const TABLE_HANDLE: u16 = 4;
+    // nft 1.1.7 and later describe the tables they make in it; Portcullis doesn't.
+    const TABLE_USERDATA: u16 = 6;
     const CHAIN_HANDLE: u16 = 2;
     const RULE_HANDLE: u16 = 3;
     const RULE_POSITION: u16 = 6;
@@ -148,7 +150,7 @@ fn snapshot() -> Vec<String> {
                 if netlink::string_attribute(table, NFTA_TABLE_NAME) == Some(TABLE_NAME) {
                     tables.push(format!(
                         "table {name}{}",
-                        attributes(table, &[TABLE_HANDLE])
+                        attributes(table, &[TABLE_HANDLE, TABLE_USERDATA])
                     ));
                 }
             })
