@@ -79,7 +79,7 @@
 </tr>
 <tr>
 <td><code dir="auto">/var/lib/portcullis/rules.batch</code></td>
-<td>The rules of the last update, as the netlink batch that puts them in place, put back at the next start (<code dir="auto">state-dir</code>). Earlier versions saved them as <code dir="auto">rules.nft</code>, an nft script, which Portcullis removes when it starts</td>
+<td>The rules of the last update, as the netlink batch that puts them in place, put back at the next start (<code dir="auto">state-dir</code>). Saved once a burst of updates ends, see <a href="/main/guides/service/#boot-order">Boot order</a>. Earlier versions saved them as <code dir="auto">rules.nft</code>, an nft script, which Portcullis removes when it starts</td>
 </tr>
 <tr>
 <td><code dir="auto">/var/lib/portcullis/owners</code></td>
