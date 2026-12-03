@@ -393,9 +393,9 @@ impl Directory {
     }
 
     /// Hostname sets of `container`'s current rules whose hostname, or pattern, matches
-    /// any of `names`.
+    /// `name` or one of its `aliases`.
     #[must_use]
-    pub fn host_sets_for(&self, container: &str, names: &[String]) -> Vec<HostSet> {
+    pub fn host_sets_for(&self, container: &str, name: &str, aliases: &[String]) -> Vec<HostSet> {
         self.read()
             .plan
             .as_deref()
@@ -404,7 +404,8 @@ impl Directory {
                     .iter()
                     .filter(|set| {
                         set.container.as_str() == container
-                            && names.iter().any(|name| set.pattern.matches(name))
+                            && (set.pattern.matches(name)
+                                || aliases.iter().any(|alias| set.pattern.matches(alias)))
                     })
                     .cloned()
                     .collect()
@@ -1033,15 +1034,15 @@ mod tests {
         );
         let directory = Directory::default();
         directory.update(&std::sync::Arc::new(plan.clone()));
-        let sets = directory.host_sets_for("web", &[test_support::HOST.to_string()]);
+        let sets = directory.host_sets_for("web", test_support::HOST, &[]);
         assert_eq!(sets.len(), 1);
         assert_eq!(
-            directory.host_sets_for("web", &["other.test".to_string()]),
+            directory.host_sets_for("web", "other.test", &[]),
             [] as [crate::firewall::HostSet; 0]
         );
         // Another container's sets.
         assert_eq!(
-            directory.host_sets_for("db", &[test_support::HOST.to_string()]),
+            directory.host_sets_for("db", test_support::HOST, &[]),
             [] as [crate::firewall::HostSet; 0]
         );
     }
@@ -1056,17 +1057,17 @@ mod tests {
         );
         let directory = Directory::default();
         directory.update(&std::sync::Arc::new(plan.clone()));
-        let found = |names: &[&str]| {
-            directory
-                .host_sets_for(
-                    "web",
-                    &names.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                )
-                .len()
-        };
-        assert_eq!(found(&["ia800.example.org"]), 1);
+        let found =
+            |name: &str, aliases: &[String]| directory.host_sets_for("web", name, aliases).len();
+        assert_eq!(found("ia800.example.org", &[]), 1);
         // A CNAME the name resolved through counts too.
-        assert_eq!(found(&["coverexample.org", "ia800.example.org"]), 1);
-        assert_eq!(found(&["a.ia800.example.org", "example.org"]), 0);
+        assert_eq!(
+            found("coverexample.org", &["ia800.example.org".to_string()]),
+            1
+        );
+        assert_eq!(
+            found("a.ia800.example.org", &["example.org".to_string()]),
+            0
+        );
     }
 }

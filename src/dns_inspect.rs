@@ -19,12 +19,11 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use hickory_proto::op::{Message, MessageType};
-use hickory_proto::rr::RData;
+use hickory_proto::rr::{Name, RData};
 use tracing::{debug, warn};
 
 use crate::connection_log::SharedHosts;
 use crate::directory::Directory;
-use crate::dns::normalize;
 use crate::events::{Dns, Event, EventBus};
 use crate::firewall::{LogAllowed, NftablesFirewall};
 use crate::nfnetlink::{
@@ -68,7 +67,7 @@ pub fn spawn(
                         .source(answer.container)
                         .is_some_and(|info| info.monitor);
                     if log_allowed.logs(monitor) {
-                        bus.publish(&Event::Dns(answer.event(&directory)));
+                        bus.publish(&Event::Dns(answer.into_event(&directory)));
                     }
                 }
             }
@@ -116,41 +115,44 @@ impl Answer {
             return None;
         }
         let query = message.queries.first()?;
-        let name = normalize(&query.name().to_utf8());
+        let asked = query.name();
 
         // The name's CNAME chain, then the addresses of the names in it. Records of other
         // names don't say anything about this one: they mustn't count for host: rules that
-        // match it.
-        let records: Vec<(String, &RData, u32)> = message
+        // match it. Names compare without case, like normalized ones.
+        // CNAME targets: no allocation for answers without any.
+        let mut chain: Vec<&Name> = Vec::new();
+        let in_chain = |chain: &[&Name], name: &Name| name == asked || chain.contains(&name);
+        let mut current = asked;
+        while let Some(target) = message
             .answers
             .iter()
-            .map(|record| (normalize(&record.name.to_utf8()), &record.data, record.ttl))
-            .collect();
-        let mut aliases: Vec<String> = Vec::new();
-        let mut current = name.clone();
-        while let Some(target) = records.iter().find_map(|(owner, data, _)| match data {
-            RData::CNAME(target) if *owner == current => Some(normalize(&target.0.to_utf8())),
-            _ => None,
-        }) {
-            if target == name || aliases.contains(&target) {
+            .find_map(|record| match &record.data {
+                RData::CNAME(target) if record.name == *current => Some(&target.0),
+                _ => None,
+            })
+        {
+            if in_chain(&chain, target) {
                 break;
             }
-            aliases.push(target.clone());
+            chain.push(target);
             current = target;
         }
-        let in_chain = |owner: &String| *owner == name || aliases.contains(owner);
-        let addresses = records
+        let addresses = message
+            .answers
             .iter()
-            .filter(|(owner, _, _)| in_chain(owner))
-            .filter_map(|(_, data, ttl)| {
-                let ttl = Duration::from_secs(u64::from(*ttl));
-                match data {
+            .filter(|record| in_chain(&chain, &record.name))
+            .filter_map(|record| {
+                let ttl = Duration::from_secs(u64::from(record.ttl));
+                match &record.data {
                     RData::A(address) => Some((IpAddr::V4(address.0), ttl)),
                     RData::AAAA(address) => Some((IpAddr::V6(address.0), ttl)),
                     _ => None,
                 }
             })
             .collect();
+        let name = normalized_name(asked);
+        let aliases = chain.iter().map(|name| normalized_name(name)).collect();
 
         Some(Self {
             container: IpAddr::V4(packet.destination),
@@ -163,19 +165,53 @@ impl Answer {
         })
     }
 
-    fn event(&self, directory: &Directory) -> Dns {
+    fn into_event(self, directory: &Directory) -> Dns {
         let info = directory.attributed(self.container);
         Dns {
             container: info.as_ref().map(|info| info.container.clone()),
             network: info.map(|info| info.network.clone()),
             resolver: self.resolver,
-            name: self.name.clone(),
-            record_type: self.record_type.clone(),
-            response_code: self.response_code.clone(),
-            aliases: self.aliases.clone(),
+            name: self.name,
+            record_type: self.record_type,
+            response_code: self.response_code,
+            aliases: self.aliases,
             answers: self.addresses.iter().map(|(address, _)| *address).collect(),
         }
     }
+}
+
+/// `name` as text, normalized (see [`crate::dns::normalize`]). Plain ASCII labels are
+/// copied as they are; punycode and labels that need escaping go through
+/// [`Name::to_utf8`].
+fn normalized_name(name: &Name) -> String {
+    // What `to_utf8` writes as it is (see hickory's `is_safe_ascii`).
+    let plain = |at: usize, byte: u8| match byte {
+        b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' => true,
+        b'-' => at > 0,
+        b'*' => at == 0,
+        _ => false,
+    };
+    let mut text = String::with_capacity(name.len());
+    for label in name {
+        if label.starts_with(b"xn--")
+            || !label.iter().enumerate().all(|(at, byte)| plain(at, *byte))
+        {
+            let mut text = name.to_utf8();
+            let length = text.trim_end_matches('.').len();
+            text.truncate(length);
+            text.make_ascii_lowercase();
+            return text;
+        }
+        if !text.is_empty() {
+            text.push('.');
+        }
+        text.extend(
+            label
+                .iter()
+                .map(|byte| char::from(byte.to_ascii_lowercase())),
+        );
+    }
+    text
 }
 
 /// Allow the answer's addresses for matching `host:` rules and remember them for attribution.
@@ -193,11 +229,7 @@ fn allow_addresses(
         return;
     };
     let now = Instant::now();
-    let mut names = Vec::with_capacity(1 + answer.aliases.len());
-    names.push(answer.name.clone());
-    names.extend(answer.aliases.iter().cloned());
-
-    for set in directory.host_sets_for(&owner.container, &names) {
+    for set in directory.host_sets_for(&owner.container, &answer.name, &answer.aliases) {
         let allowed: Vec<_> = {
             let mut hosts = hosts.lock().unwrap_or_else(PoisonError::into_inner);
             answer
@@ -233,11 +265,44 @@ mod tests {
 
     use hickory_proto::op::{Message, MessageType, OpCode, Query};
     use hickory_proto::rr::rdata::{A, CNAME};
-    use hickory_proto::rr::{Name, RData, Record, RecordType};
+    use hickory_proto::rr::{Label, Name, RData, Record, RecordType};
 
     use super::*;
     use crate::nfnetlink::PROTOCOL_UDP;
     use crate::nfnetlink::tests::{ipv4, udp};
+
+    #[test]
+    fn normalizes_names_like_their_text() {
+        let names: [&[&[u8]]; 13] = [
+            &[b"www", b"Example", b"TEST"],
+            &[b"_sip", b"_tcp", b"example", b"test"],
+            &[b"*", b"example", b"test"],
+            &[b"a-b", b"c-d", b"example"],
+            &[b"xn--bcher-kva", b"example"],
+            &[b"XN--BCHER-KVA", b"example"],
+            &[b"-a", b"example"],
+            &[b"a*", b"example"],
+            &[b"a.b", b"example"],
+            &[b"a b", b"example"],
+            &[b"a\0b", b"example"],
+            &[&[0xc3, 0xa9], b"example"],
+            &[],
+        ];
+        for labels in names {
+            // As they come in answers: any bytes.
+            let name = Name::from_labels(
+                labels
+                    .iter()
+                    .map(|label| Label::from_raw_bytes(label).expect("label")),
+            )
+            .expect("name");
+            assert_eq!(
+                normalized_name(&name),
+                crate::dns::normalize(&name.to_utf8()),
+                "{labels:?}"
+            );
+        }
+    }
 
     fn response() -> Vec<u8> {
         let name = Name::from_str("www.Example.test.").expect("name");
