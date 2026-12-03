@@ -267,6 +267,8 @@ pub struct DockerMonitor<A> {
     policy_dir: PathBuf,
     /// Configuration problems found since the last `take_warnings`.
     warnings: Vec<Warning>,
+    /// What `initialize` read of each container, for `check_containers` right after.
+    inspected: HashMap<ContainerId, DockerContainerInspect>,
 }
 
 impl<A> DockerMonitor<A>
@@ -279,6 +281,7 @@ where
             monitored: Vec::new(),
             policy_dir: PathBuf::from(policy_file::DEFAULT_POLICY_DIR),
             warnings: Vec::new(),
+            inspected: HashMap::new(),
         }
     }
 
@@ -323,16 +326,20 @@ where
         }
     }
 
-    /// The same for every container.
+    /// The same for every container. Those `initialize` read are checked as it read them.
     pub fn check_containers(&mut self, state: &RuntimeState) {
-        let ids: Vec<String> = state.containers().keys().map(ToString::to_string).collect();
-        for id in ids {
-            self.check_container(state, &id);
+        let mut inspected = std::mem::take(&mut self.inspected);
+        for id in state.containers().keys() {
+            let inspect = inspected
+                .remove(id)
+                .map_or_else(|| self.api.inspect_container(id.as_str()), Ok);
+            self.check_inspected(state, id.as_str(), inspect);
         }
     }
 
     pub fn initialize(&mut self) -> Result<RuntimeState, MonitorError> {
         debug!("collecting docker runtime state");
+        self.inspected.clear();
 
         let networks = self.api.list_networks()?;
         let containers = self.api.list_containers()?;
@@ -360,7 +367,7 @@ where
                     Ok(inspect) => {
                         container.runtime_dns_servers =
                             runtime_dns_servers(inspect.host_config.as_ref());
-                        let settings = inspect.network_settings;
+                        let settings = inspect.network_settings.as_ref();
                         for (_, endpoint) in settings
                             .iter()
                             .filter_map(|settings| settings.networks.as_ref())
@@ -381,8 +388,9 @@ where
                             }
                         }
                         container.sandbox = settings
-                            .and_then(|settings| settings.sandbox_key)
+                            .and_then(|settings| settings.sandbox_key.clone())
                             .filter(|key| !key.is_empty());
+                        self.inspected.insert(container.id.clone(), inspect);
                     }
                     Err(error) => {
                         debug!(container = %container.name, %error, "failed to inspect container");
@@ -1455,6 +1463,15 @@ mod tests {
             monitor.api.inspect_container_requests.borrow().as_slice(),
             ["abc".to_string()]
         );
+        // Their checks use what was read; only the others are inspected for them.
+        monitor.check_containers(&state);
+        assert_eq!(
+            monitor.api.inspect_container_requests.borrow().as_slice(),
+            ["abc".to_string(), "def".to_string()]
+        );
+        // Later checks ask Docker again.
+        monitor.check_containers(&state);
+        assert_eq!(monitor.api.inspect_container_requests.borrow().len(), 4);
     }
 
     #[test]

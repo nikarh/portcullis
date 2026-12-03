@@ -31,7 +31,7 @@ By default its rules stay in place. Running containers keep their last rules; co
 
 ## What happens at boot?
 
-Portcullis puts the last saved rules back before Docker starts, then waits for Docker. Containers that Docker starts on enforced networks are held until their rules are in place. Nothing runs unrestricted in between.
+Portcullis puts the saved rules of its networks back before Docker starts, then waits for Docker. Containers that Docker starts on enforced networks are held until their rules are in place. Nothing runs unrestricted in between.
 
 ## What does it cost?
 

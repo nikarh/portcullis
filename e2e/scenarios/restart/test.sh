@@ -31,6 +31,39 @@ wait_managed "$(svc_ip app net)"
 allowed "listed address after restart" tcp app 198.51.100.3 80
 blocked "unlisted address after restart" tcp app 198.51.100.5 80
 
+# Its tables removed by something else while it is stopped, with containers running. The
+# saved rules have no container's: their packets wait for its first update, then pass it.
+# Connections opened all along the start (unrestricted before it, held while the saved
+# rules are in place, then through the container's rules) all get through.
+flush_checks
+stop_portcullis
+nft delete table inet portcullis
+nft delete table bridge portcullis
+across_start="$(mktemp)"
+in_svc app python3 -c '
+import socket, time
+worst, failed, end = 0.0, 0, time.time() + 4
+while time.time() < end:
+    started = time.time()
+    s = socket.socket(); s.settimeout(5)
+    try: s.connect(("198.51.100.3", 80))
+    except OSError: failed += 1
+    worst = max(worst, time.time() - started)
+    s.close(); time.sleep(0.02)
+print(f"failed={failed} slowest={worst * 1000:.0f}ms")' >"${across_start}" 2>&1 &
+connecting=$!
+sleep 0.5
+start_portcullis
+wait "${connecting}"
+connections="$(cat "${across_start}")"
+rm -f "${across_start}"
+all_connected() {
+  printf '%s\n' "${connections}"
+  grep -q "failed=0 " <<<"${connections}"
+}
+check "a running container's connections wait for its rules after its tables were removed, and pass them" all_connected
+blocked "unlisted address after its tables were removed" tcp app 198.51.100.5 80
+
 # A container removed while Portcullis is stopped, and its address given to a new one:
 # the new one doesn't get its connections when Portcullis starts again.
 donor_ip="$(svc_ip donor net)"

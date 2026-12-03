@@ -343,6 +343,10 @@ impl Installed {
     }
 }
 
+/// What the last [`NftablesFirewall::save`] wrote, if it is known.
+#[derive(Debug, Default)]
+pub struct SavedRules(Option<Plan>);
+
 /// What [`NftablesFirewall::apply_with`] did.
 #[derive(Debug)]
 pub struct Update {
@@ -505,18 +509,28 @@ where
         }
     }
 
-    /// Save the rules of `plan`, just applied, for `restore` at the next start, as the
-    /// netlink batch that installs them from scratch. Written to a temporary file first and
+    /// Save what `restore` puts in place at the next start: the rules of `plan`, just
+    /// applied, without any container's (see [`Plan::without_containers`]), as the netlink
+    /// batch that installs them from scratch. At a boot, containers come back with new
+    /// bridge ports and MACs, often with other addresses, and the rules of the last run
+    /// would fit none of them: their packets are held until the first update anyway.
+    /// `saved` is what the last save wrote; the same isn't written again, so only a change
+    /// of networks or options writes anything. Written to a temporary file first and
     /// renamed, so a crash never leaves half a batch. Not part of `apply`: writing them can
     /// take a while, and what the new rules report should be attributed
-    /// (`Directory::update`) as soon as they are in place. `saved` is what the last save
-    /// wrote of the sources' chains, written again as it was for those that didn't change.
-    pub fn save(&self, plan: &Plan, saved: &mut SavedChains) -> Result<(), FirewallError> {
+    /// (`Directory::update`) as soon as they are in place.
+    pub fn save(&self, plan: &Plan, saved: &mut SavedRules) -> Result<(), FirewallError> {
         let Some(path) = &self.saved else {
             return Ok(());
         };
+        let plan = plan.without_containers();
+        if saved.0.as_ref() == Some(&plan) {
+            return Ok(());
+        }
+        // Until it is written, what the file holds isn't known.
+        saved.0 = None;
         let temporary = path.with_extension("tmp");
-        let mut write = || -> io::Result<()> {
+        let write = || -> io::Result<()> {
             if let Some(directory) = path.parent() {
                 fs::create_dir_all(directory)?;
             }
@@ -526,13 +540,15 @@ where
                 .truncate(true)
                 .mode(0o600)
                 .open(&temporary)?;
-            let file = write_saved(plan, self.options, saved, io::BufWriter::new(file))?
+            let file = write_saved(&plan, self.options, io::BufWriter::new(file))?
                 .into_inner()
                 .map_err(io::IntoInnerError::into_error)?;
             file.sync_all()?;
             fs::rename(&temporary, path)
         };
-        write().map_err(FirewallError::Saved)
+        write().map_err(FirewallError::Saved)?;
+        saved.0 = Some(plan);
+        Ok(())
     }
 
     /// Apply rules for `state`. Returns the plan that was applied.
@@ -741,71 +757,10 @@ struct Saving<W> {
     error: Option<io::Error>,
 }
 
-/// The chains of sources the last save wrote, by what they were written from, encoded, and
-/// the slots that numbered them. Updates change the chains of few sources, and a save writes
-/// all of them: those that are the same are written again as they were, not rendered and
-/// encoded again.
-#[derive(Default)]
-pub struct SavedChains {
-    slots: Slots,
-    chains: HashMap<Chain, (ChainInputs, Vec<u8>), FastHash>,
-    /// The commands of a chain being rendered, kept for the next.
-    scratch: Vec<Command>,
-}
-
-/// The chains of sources of a save being written, see [`SavedChains`].
-struct SavedSources<'a> {
-    /// Those the last save wrote, taken out as they are written again.
-    previous: HashMap<Chain, (ChainInputs, Vec<u8>), FastHash>,
-    saved: &'a mut SavedChains,
-    /// Writes encoded commands to the saved batch.
-    emit: &'a mut dyn FnMut(&[u8]),
-}
-
-impl SavedSources<'_> {
-    /// Write `chain` of `source`: as the last save wrote it if it is written from the same
-    /// inputs, or else rendered with `render` and encoded.
-    fn chain(
-        &mut self,
-        plan: &Plan,
-        source: &Source,
-        chain: Chain,
-        rules: &[Rule],
-        render: impl FnOnce(&mut Batch),
-    ) {
-        let (inputs, encoded) = match self.previous.remove(&chain) {
-            Some((inputs, encoded)) if inputs.are(plan, source, rules) => (inputs, encoded),
-            previous => {
-                let mut encoded = previous.map(|(_, encoded)| encoded).unwrap_or_default();
-                encoded.clear();
-                let mut scratch = std::mem::take(&mut self.saved.scratch);
-                scratch.clear();
-                let mut batch = Batch::of(scratch);
-                render(&mut batch);
-                // A chain's commands create no sets: their numbering doesn't matter.
-                let mut encoder = Encoder::resume(&mut encoded, 0);
-                for command in &batch.commands {
-                    encoder.command(0, command);
-                }
-                self.saved.scratch = batch.commands;
-                (ChainInputs::of(plan, source, rules), encoded)
-            }
-        };
-        (self.emit)(&encoded);
-        self.saved.chains.insert(chain, (inputs, encoded));
-    }
-}
-
 /// Write the saved form of the rules of `plan` to `out`: the header, then the batch that
 /// puts them in place from scratch. Each command is written as it is rendered, so that
-/// neither the commands nor the batch are ever all in memory; the chains of sources come
-/// from `saved` where they are the same (see [`SavedChains`]).
-fn write_saved<W: io::Write + 'static>(
-    plan: &Plan,
-    options: Options,
-    saved: &mut SavedChains,
-    out: W,
-) -> io::Result<W> {
+/// neither the commands nor the batch are ever all in memory.
+fn write_saved<W: io::Write + 'static>(plan: &Plan, options: Options, out: W) -> io::Result<W> {
     let mut saving = Saving {
         out,
         buffer: Vec::with_capacity(1 << 16),
@@ -831,32 +786,8 @@ fn write_saved<W: io::Write + 'static>(
             saving.error = Some(error);
         }
     }));
-    let raw = Rc::clone(&saving);
-    let mut emit = move |encoded: &[u8]| {
-        let mut saving = raw.borrow_mut();
-        if saving.error.is_none()
-            && let Err(error) = saving.out.write_all(encoded)
-        {
-            saving.error = Some(error);
-        }
-    };
-    let slots = std::mem::take(&mut saved.slots);
-    let previous = std::mem::take(&mut saved.chains);
-    let installed = render_update(
-        plan,
-        options,
-        None,
-        slots,
-        &mut batch,
-        Some(SavedSources {
-            previous,
-            saved: &mut *saved,
-            emit: &mut emit,
-        }),
-    );
-    saved.slots = installed.slots;
+    render_update(plan, options, None, Slots::default(), &mut batch);
     drop(batch);
-    drop(emit);
     let Saving {
         mut out,
         mut buffer,
@@ -902,7 +833,6 @@ pub(super) fn fresh_batch_with_slots(
                 .collect(),
         ),
         &mut batch,
-        None,
     );
     batch
 }
@@ -1200,18 +1130,16 @@ fn render_apply_script(
     previous: Option<&mut Installed>,
     out: &mut Batch,
 ) -> Installed {
-    render_update(plan, options, previous, Slots::default(), out, None)
+    render_update(plan, options, previous, Slots::default(), out)
 }
 
 /// [`render_apply_script`], with the slots sources keep from scratch (without `previous`).
-/// For a save, `saved` writes the chains of sources.
 fn render_update(
     plan: &Plan,
     options: Options,
     previous: Option<&mut Installed>,
     slots: Slots,
     out: &mut Batch,
-    saved: Option<SavedSources<'_>>,
 ) -> Installed {
     let empty = Installed {
         slots,
@@ -1279,7 +1207,6 @@ fn render_update(
         &slot_of,
         &mut written.rules,
         &mut installed,
-        saved,
     );
 
     if written.fixed_view.as_ref() == Some(&view) {
@@ -1514,8 +1441,7 @@ fn render_declarations(out: &mut Batch, declared: &mut Declarations, reassigned:
 
 /// The chains of each source, before the maps that lead to them are filled. Only those
 /// whose rules changed are written: whether they did is told from what the rules are
-/// written from ([`ChainInputs`]), without writing them. A save (`saved`) writes all of
-/// them, those that didn't change since the last save as it wrote them.
+/// written from ([`ChainInputs`]), without writing them.
 fn render_source_chains(
     out: &mut Batch,
     plan: &Plan,
@@ -1523,80 +1449,44 @@ fn render_source_chains(
     slots: &[usize],
     previous: &mut SourceChains,
     installed: &mut Installed,
-    mut saved: Option<SavedSources<'_>>,
 ) {
     for (source, &slot) in plan.sources.iter().zip(slots) {
         let chain = Chain::Egress(slot);
         let rules = plan.egress_rules(source);
-        let render =
-            |out: &mut Batch| render_egress_chain(out, plan, source, chain, rules, options);
-        match &mut saved {
-            Some(saved) => saved.chain(plan, source, chain, rules, render),
-            None if !Written::chain(plan, source, chain, rules, previous, installed) => {
-                render(out);
+        let written = Written::chain(plan, source, chain, rules, previous, installed);
+        if !written {
+            begin_chain(out, chain);
+            render_related(out, chain, source.address);
+            for rule in rules {
+                render_rule(plan, source, chain, rule, options, out);
             }
-            None => {}
+            decide(
+                out,
+                chain,
+                Vec::new(),
+                Outcome::deny(options, source.monitor, "egress")
+                    .for_address(source.address)
+                    .original(),
+            );
         }
         if source.address.is_ipv4() && icc_chain_needed(plan, source, options) {
             let chain = Chain::Icc(slot);
             let rules = plan.icc_rules(source);
-            let render =
-                |out: &mut Batch| render_icc_chain(out, plan, source, chain, rules, options);
-            match &mut saved {
-                Some(saved) => saved.chain(plan, source, chain, rules, render),
-                None if !Written::chain(plan, source, chain, rules, previous, installed) => {
-                    render(out);
+            if !Written::chain(plan, source, chain, rules, previous, installed) {
+                begin_chain(out, chain);
+                out.rule(
+                    chain,
+                    vec![
+                        Expr::cmp(Key::CtState, Value::CtState(CtState::Established)),
+                        ACCEPT,
+                    ],
+                );
+                render_related(out, chain, source.address);
+                for rule in rules {
+                    render_rule(plan, source, chain, rule, options, out);
                 }
-                None => {}
             }
         }
-    }
-}
-
-/// The egress chain of `source`: its `rules`, then the deny.
-fn render_egress_chain(
-    out: &mut Batch,
-    plan: &Plan,
-    source: &Source,
-    chain: Chain,
-    rules: &[Rule],
-    options: Options,
-) {
-    begin_chain(out, chain);
-    render_related(out, chain, source.address);
-    for rule in rules {
-        render_rule(plan, source, chain, rule, options, out);
-    }
-    decide(
-        out,
-        chain,
-        Vec::new(),
-        Outcome::deny(options, source.monitor, "egress")
-            .for_address(source.address)
-            .original(),
-    );
-}
-
-/// The ICC chain of `source`: established connections, then its `rules`.
-fn render_icc_chain(
-    out: &mut Batch,
-    plan: &Plan,
-    source: &Source,
-    chain: Chain,
-    rules: &[Rule],
-    options: Options,
-) {
-    begin_chain(out, chain);
-    out.rule(
-        chain,
-        vec![
-            Expr::cmp(Key::CtState, Value::CtState(CtState::Established)),
-            ACCEPT,
-        ],
-    );
-    render_related(out, chain, source.address);
-    for rule in rules {
-        render_rule(plan, source, chain, rule, options, out);
     }
 }
 
@@ -6251,72 +6141,6 @@ add chain bridge portcullis arp_check_monitor
     }
 
     #[test]
-    fn saves_unchanged_chains_as_they_were_written() {
-        // Containers come and go, and their rules change: each save is the same as one
-        // that renders every chain, numbered the same.
-        let mut states = Vec::new();
-        let mut state = test_support::icc_state();
-        states.push(state.clone());
-        test_support::add_container(
-            &mut state,
-            "new",
-            "new",
-            &[("net0", "172.18.0.4", &[])],
-            test_support::policy(
-                crate::model::IccMode::Deny,
-                vec![test_support::host_egress()],
-            ),
-        );
-        states.push(state.clone());
-        state.apply_action(crate::model::RuntimeStateAction::RemoveContainer {
-            container_id: "other".to_string().into(),
-        });
-        states.push(state.clone());
-        test_support::add_container(
-            &mut state,
-            "next",
-            "next",
-            &[("net0", "172.18.0.3", &[])],
-            test_support::policy(crate::model::IccMode::AllowListed, Vec::new()),
-        );
-        states.push(state.clone());
-        state.apply_action(crate::model::RuntimeStateAction::RemoveContainer {
-            container_id: "new".to_string().into(),
-        });
-        test_support::add_container(
-            &mut state,
-            "new",
-            "new",
-            &[("net0", "172.18.0.4", &[])],
-            test_support::policy(
-                crate::model::IccMode::Deny,
-                vec![crate::model::EgressRule {
-                    target: crate::model::EgressTarget::IpCidr(test_support::net("8.8.8.0/24")),
-                    services: vec![test_support::tcp(53)],
-                }],
-            ),
-        );
-        states.push(state);
-
-        let mut saved = SavedChains::default();
-        for state in states {
-            let plan = Plan::build(&state, &mut MockResolver::default(), &[], false);
-            let slots = saved.slots.clone();
-            let reused = write_saved(&plan, OPTIONS, &mut saved, Vec::new()).expect("save");
-            let mut fresh_chains = SavedChains {
-                slots,
-                ..SavedChains::default()
-            };
-            let fresh = write_saved(&plan, OPTIONS, &mut fresh_chains, Vec::new()).expect("save");
-            assert!(
-                reused == fresh,
-                "a save differs from one that renders everything"
-            );
-            assert_eq!(saved.slots, fresh_chains.slots);
-        }
-    }
-
-    #[test]
     fn saves_rules_to_restore_them_at_the_next_start() {
         let path = std::env::temp_dir().join(format!(
             "portcullis-saved-{}/rules.batch",
@@ -6331,29 +6155,50 @@ add chain bridge portcullis arp_check_monitor
             "nothing saved yet"
         );
         let mut resolver = MockResolver::default();
+        let mut saved_rules = SavedRules::default();
         let mut last = None;
-        let mut saved_chains = SavedChains::default();
         for state in [test_support::icc_state(), test_support::hostname_state()] {
             let plan = firewall
                 .apply(&state, &mut resolver, &[], false)
                 .expect("apply");
-            firewall.save(&plan, &mut saved_chains).expect("save");
+            firewall.save(&plan, &mut saved_rules).expect("save");
             last = Some(plan);
         }
-        // The saved batch installs the last update's rules from scratch, unlike the update
-        // itself.
-        let fresh = fresh_batch(&last.expect("plan"), OPTIONS);
+        // The saved batch installs the last update's rules from scratch, without any
+        // container's: their packets wait for the next start's first update.
+        let last = last.expect("plan");
+        let fresh = fresh_batch(&last.without_containers(), OPTIONS);
         let script = fresh.to_string();
         assert!(script.starts_with("add table inet portcullis\ndelete table inet portcullis\n"));
-        // ...with nothing of the update before it.
-        assert!(script.contains("ct original ip daddr @pc_h4_"));
+        assert!(!script.contains("@pc_h4_"), "{script}");
+        assert!(!script.contains("egress0"), "{script}");
         assert!(!script.contains("delete chain"), "{script}");
+        // The networks' are there: packets of their containers are held.
+        assert!(script.contains("br-net0"), "{script}");
         let saved = fs::read(&path).expect("saved");
         let mut encoded = SAVED_HEADER.to_vec();
         let mut whole = Vec::new();
         Encoder::new(&mut whole).batch(&fresh);
         encoded.extend_from_slice(&whole);
         assert_eq!(saved, encoded);
+
+        // Containers that come and go change nothing saved: it isn't written again.
+        fs::remove_file(&path).expect("remove");
+        let plan = firewall
+            .apply(
+                &test_support::shared_hostname_state(),
+                &mut resolver,
+                &[],
+                false,
+            )
+            .expect("apply");
+        firewall.save(&plan, &mut saved_rules).expect("save");
+        assert!(!path.exists());
+        // A new run doesn't know what is saved: it writes it once.
+        firewall
+            .save(&plan, &mut SavedRules::default())
+            .expect("save");
+        assert_eq!(fs::read(&path).expect("saved"), saved);
 
         // Without tables in place (after a reboot), restoring puts it in place, and the next
         // update changes what it installed in place.

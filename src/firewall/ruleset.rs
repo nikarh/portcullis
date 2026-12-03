@@ -934,6 +934,7 @@ impl Batch {
     }
 
     /// A batch of `commands`.
+    #[cfg(test)]
     pub fn of(commands: Vec<Command>) -> Self {
         Self {
             commands,
