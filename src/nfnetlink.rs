@@ -370,8 +370,12 @@ impl NfqueueSocket {
     }
 
     /// Make [`Self::receive`] give up after `timeout` without packets, with an error of
-    /// kind `WouldBlock`.
-    pub fn set_receive_timeout(&self, timeout: Duration) -> io::Result<()> {
+    /// kind `WouldBlock`; or wait for as long as it takes, with `None`.
+    pub fn set_receive_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        // A zero timeout is none at all: round up.
+        let timeout = timeout.map_or(Duration::ZERO, |timeout| {
+            timeout.max(Duration::from_micros(1))
+        });
         let timeout = nix::sys::time::TimeVal::new(
             i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
             i64::from(timeout.subsec_micros()),
