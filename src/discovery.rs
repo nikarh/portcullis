@@ -23,7 +23,7 @@ use indexmap::IndexMap;
 use nix::errno::Errno;
 use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify, InotifyEvent, WatchDescriptor};
 use serde::Deserialize;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::docker::raw::DockerHostConfig;
 use crate::model::{Container, Network, NetworkAttachment, NetworkId};
@@ -32,22 +32,29 @@ use crate::rtnetlink::{Link, PortFinder, RouteSocket};
 
 pub const DEFAULT_CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
-/// The parts of Docker's `config.v2.json` used here.
+/// The parts of Docker's `config.v2.json` used here. The file is Docker's own, not an
+/// interface it keeps stable: what a container's rules come from (`Config.Labels`) must be
+/// there, or the container waits for Docker's report, rather than taken as unlabelled.
 #[derive(Debug, Deserialize)]
 struct ContainerFile {
     #[serde(rename = "Name")]
     name: String,
-    #[serde(rename = "Config", default)]
+    #[serde(rename = "Config")]
     config: ConfigFile,
     #[serde(rename = "NetworkSettings", default)]
     network_settings: Option<NetworkSettingsFile>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct ConfigFile {
-    #[serde(rename = "Labels", default)]
-    labels: Option<IndexMap<String, String>>,
+    #[serde(rename = "Labels")]
+    labels: Labels,
 }
+
+/// A container's labels: `null` when it has none (Docker writes `{}`), but never left out.
+/// Not an `Option` itself: a missing `Option` would read as `None`.
+#[derive(Debug, Deserialize)]
+struct Labels(Option<IndexMap<String, String>>);
 
 #[derive(Debug, Deserialize)]
 struct NetworkSettingsFile {
@@ -75,6 +82,8 @@ pub struct Discovery {
     known: HashMap<String, KnownScope>,
     /// Docker's containers' cgroups.
     scopes: CgroupScopes,
+    /// A file Docker keeps couldn't be read as expected, which was reported.
+    unreadable_reported: bool,
 }
 
 /// The namespace ID of the processes of a container's cgroup, found before, and which
@@ -98,7 +107,18 @@ impl Discovery {
             scopes: CgroupScopes::new(cgroup_root),
             policy_dir,
             known: HashMap::new(),
+            unreadable_reported: false,
         })
+    }
+
+    /// Report, once, that a file Docker keeps for a container wasn't as expected: likely a
+    /// Docker version that changed it. Containers then wait for Docker's report.
+    fn unreadable(&mut self, error: io::Error) -> io::Error {
+        if error.kind() == io::ErrorKind::InvalidData && !self.unreadable_reported {
+            self.unreadable_reported = true;
+            warn!(%error, "can't read the files Docker keeps for a container, maybe changed by a Docker version; new containers wait for Docker's report instead of being found at once");
+        }
+        error
     }
 
     /// The container behind bridge port `port` on one of `networks`, attached to that
@@ -168,11 +188,11 @@ impl Discovery {
             debug!(port, "no container process in the port's namespace yet");
             return Ok(None);
         };
-        let host_config = host_config?;
+        let host_config = host_config.map_err(|error| self.unreadable(error))?;
         let mut path = self.docker_root.join("containers");
         path.push(&id);
         path.push("config.v2.json");
-        let file: ContainerFile = read_json(&path)?;
+        let file: ContainerFile = read_json(&path).map_err(|error| self.unreadable(error))?;
         let aliases = file
             .network_settings
             .and_then(|settings| settings.networks)
@@ -185,7 +205,7 @@ impl Discovery {
         // Docker's report of the container raises the warnings about its labels.
         let policy = policy_from_labels(
             &name,
-            &file.config.labels.unwrap_or_default(),
+            &file.config.labels.0.unwrap_or_default(),
             &self.policy_dir,
             &mut Vec::new(),
         );
@@ -486,8 +506,14 @@ fn first_process(directory: &Path, depth: u32) -> Option<u32> {
         .find_map(|entry| first_process(&entry.path(), depth - 1))
 }
 
+/// The JSON file at `path`; one that isn't as expected fails with `InvalidData`.
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> io::Result<T> {
-    serde_json::from_slice(&fs::read(path)?).map_err(io::Error::other)
+    serde_json::from_slice(&fs::read(path)?).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: {error}", path.display()),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -503,7 +529,7 @@ mod tests {
         )
         .expect("config.v2.json");
         assert_eq!(file.name, "/web");
-        assert_eq!(file.config.labels.map(|labels| labels.len()), Some(1));
+        assert_eq!(file.config.labels.0.map(|labels| labels.len()), Some(1));
         let endpoint = file
             .network_settings
             .and_then(|settings| settings.networks)
@@ -517,7 +543,32 @@ mod tests {
 
         let file: ContainerFile =
             serde_json::from_str(r#"{"Name":"/bare","Config":{"Labels":null}}"#).expect("bare");
-        assert!(file.config.labels.is_none());
+        assert!(file.config.labels.0.is_none());
+        let file: ContainerFile =
+            serde_json::from_str(r#"{"Name":"/bare","Config":{"Labels":{}}}"#).expect("bare");
+        assert_eq!(file.config.labels.0.map(|labels| labels.len()), Some(0));
+    }
+
+    #[test]
+    fn doesnt_take_a_container_as_unlabelled_when_the_file_doesnt_say() {
+        // A Docker version that keeps the labels elsewhere: the container waits for
+        // Docker's report rather than getting the rules of one without labels.
+        for json in [
+            r#"{"Name":"/web"}"#,
+            r#"{"Name":"/web","Config":{}}"#,
+            r#"{"Name":"/web","Config":{"Image":"web"}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ContainerFile>(json).is_err(),
+                "{json}"
+            );
+        }
+        let path =
+            std::env::temp_dir().join(format!("portcullis-discovery-{}.json", std::process::id()));
+        fs::write(&path, r#"{"Name":"/web","Config":{}}"#).expect("write");
+        let error = read_json::<ContainerFile>(&path).expect_err("no labels");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
