@@ -33,6 +33,7 @@ Portcullis assumes a container may be compromised and actively try to get past i
 ## Timing
 
 - Packets from a port Portcullis doesn't know yet (a container that just started) are held for at most 2 seconds and then denied. Flooding that queue makes the kernel drop them; it never lets them through. On networks in monitor mode the same queue lets them through instead.
+- Packets from a managed container's port with someone else's address or MAC go through the same queue, and come back at once to be denied. A container can't use them to fill the queue: beyond 100 per second they are denied without it.
 - Rule updates never misjudge packets that pass while the kernel puts them in place. The `updates` end-to-end scenario floods traffic between containers and out while rules are updated dozens of times.
 
 ## DNS

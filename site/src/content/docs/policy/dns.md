@@ -33,7 +33,7 @@ portcullis.dns.<name>=<target>
 
 Setting any `portcullis.dns.*` label replaces the default, so list `docker` too if you still want it. Invalid `portcullis.dns.*` labels leave the container with no DNS, rather than the default.
 
-The host's DNS servers are the `nameserver` entries of the host's `/etc/resolv.conf`, or of `/run/systemd/resolve/resolv.conf` when the former only points at systemd-resolved's local stub. Loopback addresses are left out. They are read again on every rule update.
+The host's DNS servers are the `nameserver` entries of the host's `/etc/resolv.conf`, or of `/run/systemd/resolve/resolv.conf` when the former only points at systemd-resolved's local stub. Loopback addresses are left out. When they change, the rules are updated at once.
 
 DNS rules are checked before egress rules, so an egress label like `ip:1.1.1.1,udp:53` has no effect; use `portcullis.dns.x=ip:1.1.1.1` instead. DNS rules cover DNS leaving the container's network; a resolver running in a container on the same network is reached under the [ICC rules](/policy/icc/).
 

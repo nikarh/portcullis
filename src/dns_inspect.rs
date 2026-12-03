@@ -164,7 +164,7 @@ impl Answer {
         let info = directory.attributed(self.container);
         Dns {
             container: info.as_ref().map(|info| info.container.clone()),
-            network: info.map(|info| info.network),
+            network: info.map(|info| info.network.clone()),
             resolver: self.resolver,
             name: self.name.clone(),
             record_type: self.record_type.clone(),

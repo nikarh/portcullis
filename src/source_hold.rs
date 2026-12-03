@@ -12,6 +12,12 @@
 //! - if the source is still unknown after a grace period, the packet is replayed with a
 //!   mark that the bridge table denies, and reports, like any spoofed source.
 //!
+//! The bridge table also queues packets from a managed container's port that its rules
+//! don't take for the container's own. That is normally a spoofed source, but can be the
+//! container's own packet, judged while an update with its rules was being committed. Such
+//! a packet is replayed at once, with a mark that has the bridge table deny it as from an
+//! unknown source if the rules still don't take it for the container's.
+//!
 //! While a packet is held, the main loop is asked to find its sender from the kernel and
 //! Docker's files (`discovery`), without waiting for Docker's events and API; until the
 //! container has a process, it is asked again every [`DISCOVER_RETRY`]. A container that
@@ -35,7 +41,7 @@ use crossbeam_channel::{RecvTimeoutError, Sender, unbounded};
 use tracing::{debug, warn};
 
 use crate::directory::{Directory, SourceInfo};
-use crate::firewall::HOLD_EXPIRED_MARK;
+use crate::firewall::{HOLD_CHECKED_MARK, HOLD_EXPIRED_MARK};
 use crate::model::{MacAddress, PortState};
 use crate::nfnetlink::{
     ArpPacket, Ipv4Packet, NfqueueSocket, Overruns, QueueOverflow, QueueVerdict, is_overrun,
@@ -154,9 +160,17 @@ pub fn spawn(
             let verdicts = {
                 let mut pending = pending.lock().unwrap_or_else(PoisonError::into_inner);
                 let verdicts = release(&mut pending, now, |held| {
-                    held.source
+                    if held.port.is_some_and(|port| directory.manages_port(port)) {
+                        Origin::ManagedPort
+                    } else if held
+                        .source
                         .and_then(|source| directory.source(source))
                         .is_some_and(|info| sent_by(held, &info))
+                    {
+                        Origin::Known
+                    } else {
+                        Origin::Unknown
+                    }
                 });
                 for port in ports_to_discover(&pending, &mut asked, now) {
                     let _ = discover.send(port);
@@ -205,8 +219,17 @@ fn source_address(payload: &[u8]) -> Option<IpAddr> {
         .map(IpAddr::V4)
 }
 
-/// Take the packets that can be released from `pending`: replay those whose source is now
-/// known, and those past their deadline with the mark that denies them.
+/// Where a held packet came from, as far as the rules applied know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    /// A managed container's port: the rules judge it again, and deny it at once if it
+    /// isn't the container's own.
+    ManagedPort,
+    /// The source it claims, known now.
+    Known,
+    Unknown,
+}
+
 /// Whether `held` matches the source it claims, as the rules check it: the MAC only when
 /// Docker reported one, and the port only where Portcullis found it. A container without a
 /// port can't have sent anything.
@@ -219,21 +242,27 @@ fn sent_by(held: &Held, info: &SourceInfo) -> bool {
         }
 }
 
+/// Take the packets that can be released from `pending`: replay those from a managed
+/// container's port, or whose source is now known, and those past their deadline with the
+/// mark that denies them.
 fn release(
     pending: &mut Vec<Held>,
     now: Instant,
-    known: impl Fn(&Held) -> bool,
+    origin: impl Fn(&Held) -> Origin,
 ) -> Vec<(u32, QueueVerdict)> {
     let mut verdicts = Vec::new();
     pending.retain(|held| {
-        let verdict = if known(held) {
-            QueueVerdict::Repeat { mark: None }
-        } else if held.source.is_none() || now >= held.deadline {
-            QueueVerdict::Repeat {
-                mark: Some(HOLD_EXPIRED_MARK),
+        let verdict = match origin(held) {
+            Origin::ManagedPort => QueueVerdict::Repeat {
+                mark: Some(HOLD_CHECKED_MARK),
+            },
+            Origin::Known => QueueVerdict::Repeat { mark: None },
+            Origin::Unknown if held.source.is_none() || now >= held.deadline => {
+                QueueVerdict::Repeat {
+                    mark: Some(HOLD_EXPIRED_MARK),
+                }
             }
-        } else {
-            return true;
+            Origin::Unknown => return true,
         };
         verdicts.push((held.id, verdict));
         false
@@ -270,11 +299,46 @@ mod tests {
             },
         ];
         let verdicts = release(&mut pending, now, |held| {
-            held.source == Some(ip("172.18.0.2"))
+            if held.source == Some(ip("172.18.0.2")) {
+                Origin::Known
+            } else {
+                Origin::Unknown
+            }
         });
         assert_eq!(verdicts, vec![(1, QueueVerdict::Repeat { mark: None })]);
         assert_eq!(pending.len(), 1);
         assert_eq!(pending.first().map(|held| held.id), Some(2));
+    }
+
+    /// A managed container's port is in the rules with the container's address and MAC.
+    /// While an update is being committed, the rules can judge a packet with the port but not
+    /// the rest; it may be the container's own then, so it is held, and replayed at once,
+    /// marked to be denied as a spoofed source if the rules still don't take it for the
+    /// container's. So is a packet from that port that only claims an address, which isn't
+    /// held until its deadline.
+    #[test]
+    fn replays_packets_from_managed_ports_at_once_to_be_judged_again() {
+        let now = Instant::now();
+        let held = |id, source| Held {
+            id,
+            source: Some(ip(source)),
+            mac: Some(MacAddress::new([2, 0, 0, 0, 0, 1])),
+            port: Some(7),
+            deadline: now + Duration::from_secs(2),
+        };
+        let mut pending = vec![held(1, "172.18.0.2"), held(2, "172.18.0.9")];
+        let verdicts = release(&mut pending, now, |held| {
+            if held.port == Some(7) {
+                Origin::ManagedPort
+            } else {
+                Origin::Unknown
+            }
+        });
+        let checked = QueueVerdict::Repeat {
+            mark: Some(HOLD_CHECKED_MARK),
+        };
+        assert_eq!(verdicts, vec![(1, checked), (2, checked)]);
+        assert_eq!(pending, [] as [Held; 0]);
     }
 
     #[test]
@@ -384,7 +448,7 @@ mod tests {
         let expired = QueueVerdict::Repeat {
             mark: Some(HOLD_EXPIRED_MARK),
         };
-        let verdicts = release(&mut pending, now, |_| false);
+        let verdicts = release(&mut pending, now, |_| Origin::Unknown);
         assert_eq!(verdicts, vec![(1, expired), (2, expired)]);
         assert_eq!(pending, [] as [Held; 0]);
     }

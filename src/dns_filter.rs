@@ -191,7 +191,7 @@ fn denied(
         },
         reason: Reason::Dns,
         container: info.as_ref().map(|info| info.container.clone()),
-        network: info.map(|info| info.network),
+        network: info.map(|info| info.network.clone()),
         protocol: match packet.map(|packet| packet.protocol) {
             Some(PROTOCOL_TCP) => "tcp".into(),
             _ => "udp".into(),
@@ -255,7 +255,7 @@ mod tests {
         );
         let plan = Plan::build(&state, &mut MockResolver::default(), &[], false);
         let directory = Directory::default();
-        directory.update(&plan);
+        directory.update(&std::sync::Arc::new(plan.clone()));
         directory
     }
 
