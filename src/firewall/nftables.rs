@@ -347,8 +347,11 @@ impl Installed {
 #[derive(Debug)]
 pub struct Update {
     pub plan: Arc<Plan>,
-    /// Whether anything was put in place: not when the rules were those of the plan already.
+    /// Whether the plan changed: not when the rules were those of the plan already.
     pub changed: bool,
+    /// Whether the rules in the kernel changed. A plan can change without its rules: what
+    /// it reports (hostnames that don't resolve) is not in them.
+    pub written: bool,
 }
 
 /// The addresses Portcullis knows for a hostname set it kept from a previous run, to renew
@@ -588,6 +591,7 @@ where
                 return Ok(Update {
                     plan,
                     changed: false,
+                    written: false,
                 });
             }
         }
@@ -606,7 +610,13 @@ where
             render_apply_script(&plan, self.options, installed.as_mut(), &mut batch);
         let rendered = started.elapsed();
         before(&plan);
-        let mut now_installed = match self.runner.run(&batch) {
+        let written = !batch.commands.is_empty();
+        let run = if written {
+            self.runner.run(&batch)
+        } else {
+            Ok(())
+        };
+        let mut now_installed = match run {
             Ok(()) => now_installed,
             // Tables another version left may not fit these rules (a set of another type):
             // start from empty ones.
@@ -645,6 +655,7 @@ where
         Ok(Update {
             plan,
             changed: true,
+            written,
         })
     }
 
@@ -5945,6 +5956,58 @@ add chain bridge portcullis arp_check_monitor
             .expect("apply should succeed");
         assert_eq!(plan.unresolved_hosts, vec![test_support::UNRESOLVABLE_HOST]);
         assert_eq!(firewall.runner.scripts.lock().expect("lock").len(), 1);
+    }
+
+    #[test]
+    fn sends_nothing_when_only_unresolved_hosts_change() {
+        /// Resolves nothing; whether a hostname was looked up already is `looked_up`.
+        struct Lookups {
+            looked_up: bool,
+        }
+        impl HostResolver for Lookups {
+            fn default_hold(&self) -> Duration {
+                test_support::HOLD
+            }
+            fn addresses(
+                &mut self,
+                _container: &str,
+                _host: &str,
+                _hold: Duration,
+            ) -> Vec<(IpAddr, Duration)> {
+                Vec::new()
+            }
+            fn looked_up_before(&self, _host: &str) -> bool {
+                self.looked_up
+            }
+        }
+
+        let firewall = NftablesFirewall::new(RecordingRunner::default(), OPTIONS);
+        let state = test_support::unresolvable_state();
+        let mut lookups = Lookups { looked_up: false };
+        let first = firewall
+            .apply_with(&state, &mut lookups, &[], false, |_| {}, |_| {})
+            .expect("apply");
+        assert!(first.changed && first.written);
+        assert_eq!(first.plan.unresolved_hosts, [] as [String; 0]);
+
+        // The first lookup failed: the update reports it, with the rules as they were.
+        lookups.looked_up = true;
+        let second = firewall
+            .apply_with(&state, &mut lookups, &[], false, |_| {}, |_| {})
+            .expect("apply");
+        assert!(second.changed);
+        assert!(!second.written);
+        assert_eq!(
+            second.plan.unresolved_hosts,
+            vec![test_support::UNRESOLVABLE_HOST]
+        );
+        assert_eq!(firewall.runner.scripts.lock().expect("lock").len(), 1);
+
+        // The plan is in place: the same again changes nothing.
+        let third = firewall
+            .apply_with(&state, &mut lookups, &[], false, |_| {}, |_| {})
+            .expect("apply");
+        assert!(!third.changed && !third.written);
     }
 
     #[test]

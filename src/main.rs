@@ -615,6 +615,7 @@ impl Applier {
             Ok(Update {
                 plan,
                 changed: false,
+                ..
             }) => {
                 self.failures = 0;
                 // Nothing to report but warnings about containers.
@@ -625,7 +626,7 @@ impl Applier {
                 }
                 Ok(())
             }
-            Ok(Update { plan, .. }) => {
+            Ok(Update { plan, written, .. }) => {
                 self.failures = 0;
                 // "applied" closes an update: everything it caused comes before it.
                 self.report_changes(state, &plan);
@@ -641,7 +642,10 @@ impl Applier {
                     connections = ?connections,
                     "rule update timings"
                 );
-                self.saver.save(plan);
+                // The saved rules are those of this plan already when none changed.
+                if written || self.saver.unsaved() {
+                    self.saver.save(plan);
+                }
                 Ok(())
             }
             Err(error) => {
