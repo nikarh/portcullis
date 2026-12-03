@@ -58,7 +58,7 @@ use crate::events::{
     ContainerAction, ContainerChange, Event, EventBus, Mode, Sinks, Warning, WarningKind,
 };
 use crate::firewall::{
-    CtMarkBits, FirewallError, NameChecks, NftablesFirewall, Options, Plan, Restored, SavedChains,
+    CtMarkBits, FirewallError, NameChecks, NftablesFirewall, Options, Plan, Restored, SavedRules,
     Update,
 };
 use crate::logging::LoggingError;
@@ -76,7 +76,7 @@ const NFLOG_GROUP: u16 = 4242;
 const DNS_QUEUE: u16 = 4242;
 /// NFQUEUE number packets of not yet known containers are held in.
 const SOURCE_QUEUE: u16 = 4243;
-/// File in the state directory the rules of the last update are saved to (see `Saver`).
+/// File in the state directory the rules of the networks are saved to (see `Saver`).
 const SAVED_RULES: &str = "rules.batch";
 /// Where earlier versions saved their rules, as an nft script.
 const LEGACY_SAVED_RULES: &str = "rules.nft";
@@ -475,12 +475,13 @@ const SAVE_SETTLE: Duration = Duration::from_secs(1);
 /// How long a save waits for updates to settle at most.
 const SAVE_DELAY: Duration = Duration::from_secs(5);
 
-/// Saves the rules of updates for the next start (see `NftablesFirewall::save`), in a
-/// thread of its own: writing all rules takes a while, and the main loop may have the next
-/// update to apply already. Updates come in bursts (a container that restarts makes
-/// several), and each save writes all rules: a save waits until updates settle
-/// (`SAVE_SETTLE`, at most `SAVE_DELAY` after the first one it waits for), and the latest
-/// is saved with `save`. Dropping it saves the last one right away, and waits for that.
+/// Saves the rules of updates for the next start (see `NftablesFirewall::save`, which
+/// writes only when the networks or options changed), in a thread of its own: writing
+/// takes a while, and the main loop may have the next update to apply already. Updates
+/// come in bursts (networks that a Compose project creates), so a save waits until they
+/// settle (`SAVE_SETTLE`, at most `SAVE_DELAY` after the first one it waits for), and the
+/// latest is saved with `save`. Dropping it saves the last one right away, and waits for
+/// that.
 struct Saver {
     plans: Option<Sender<Arc<Plan>>>,
     thread: Option<thread::JoinHandle<()>>,
@@ -1088,7 +1089,7 @@ fn run(config: &Config) -> Result<(), MainError> {
         failures: 0,
         saver: {
             let firewall = Arc::clone(&firewall);
-            let mut saved = SavedChains::default();
+            let mut saved = SavedRules::default();
             Saver::spawn(SAVE_SETTLE, SAVE_DELAY, move |plan| {
                 firewall.save(plan, &mut saved)
             })

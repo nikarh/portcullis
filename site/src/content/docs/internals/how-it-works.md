@@ -27,7 +27,7 @@ Each update changes the rules in one atomic step, so there is never a moment wit
 
 Portcullis only removes access. Traffic that a policy allows still goes through Docker's own rules afterwards, so things Docker blocks (internal networks, isolation between networks) stay blocked.
 
-Every update is also saved to the state directory, so the rules can be put back before Docker starts at the next boot. See [Boot order](/guides/service/#boot-order).
+The rules of the managed networks, without any container's, are saved to the state directory, so they can be put back before Docker starts at the next boot and hold containers' packets until their rules are in place. See [Boot order](/guides/service/#boot-order).
 
 ## Containers that just started
 
