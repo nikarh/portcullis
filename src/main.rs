@@ -58,7 +58,8 @@ use crate::events::{
     ContainerAction, ContainerChange, Event, EventBus, Mode, Sinks, Warning, WarningKind,
 };
 use crate::firewall::{
-    CtMarkBits, FirewallError, NameChecks, NftablesFirewall, Options, Plan, Restored, Update,
+    CtMarkBits, FirewallError, NameChecks, NftablesFirewall, Options, Plan, Restored, SavedChains,
+    Update,
 };
 use crate::logging::LoggingError;
 use crate::model::{ContainerId, RuntimeState, RuntimeStateAction};
@@ -1087,7 +1088,10 @@ fn run(config: &Config) -> Result<(), MainError> {
         failures: 0,
         saver: {
             let firewall = Arc::clone(&firewall);
-            Saver::spawn(SAVE_SETTLE, SAVE_DELAY, move |plan| firewall.save(plan))
+            let mut saved = SavedChains::default();
+            Saver::spawn(SAVE_SETTLE, SAVE_DELAY, move |plan| {
+                firewall.save(plan, &mut saved)
+            })
         },
         ports: rtnetlink::PortFinder::open().map_err(MainError::SourceHold)?,
     };
