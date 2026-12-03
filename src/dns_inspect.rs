@@ -28,7 +28,7 @@ use crate::dns::normalize;
 use crate::events::{Dns, Event, EventBus};
 use crate::firewall::{LogAllowed, NftablesFirewall};
 use crate::nfnetlink::{
-    Ipv4Packet, NfqueueSocket, Overruns, PROTOCOL_TCP, QueueOverflow, QueueVerdict, is_overrun,
+    Ipv4Packet, NfqueueSocket, Overruns, PROTOCOL_TCP, QueueOverflow, is_overrun,
 };
 
 /// Start inspecting DNS answers held in NFQUEUE `queue`. Answers are reported as events
@@ -61,7 +61,7 @@ pub fn spawn(
                     return;
                 }
             };
-            for packet in packets {
+            for packet in &packets {
                 if let Some(answer) = Answer::parse(&packet.payload) {
                     allow_addresses(&answer, &firewall, &directory, &hosts);
                     let monitor = directory
@@ -71,10 +71,13 @@ pub fn spawn(
                         bus.publish(&Event::Dns(answer.event(&directory)));
                     }
                 }
-                // Answers are always released; inspection never blocks DNS.
-                if let Err(error) = socket.verdict(packet.id, QueueVerdict::Accept) {
-                    warn!(%error, "failed to release a DNS answer");
-                }
+            }
+            // Answers are always released; inspection never blocks DNS. Those received
+            // together go in one verdict.
+            if let Some(last) = packets.last()
+                && let Err(error) = socket.accept_up_to(last.id)
+            {
+                warn!(%error, "failed to release DNS answers");
             }
         }
     }))

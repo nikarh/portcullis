@@ -63,6 +63,7 @@ const NFULA_VLAN: u16 = 20;
 const NFQNL_MSG_PACKET: u16 = 0;
 const NFQNL_MSG_VERDICT: u16 = 1;
 const NFQNL_MSG_CONFIG: u16 = 2;
+const NFQNL_MSG_VERDICT_BATCH: u16 = 3;
 const NFQA_CFG_CMD: u16 = 1;
 const NFQA_CFG_PARAMS: u16 = 2;
 const NFQA_CFG_MASK: u16 = 4;
@@ -95,26 +96,74 @@ pub enum QueueVerdict {
     Repeat { mark: Option<u32> },
 }
 
-fn encode_verdict(queue: u16, id: u32, verdict: QueueVerdict) -> Vec<u8> {
-    let code = match verdict {
-        QueueVerdict::Accept => NF_ACCEPT,
-        QueueVerdict::Repeat { .. } => NF_REPEAT,
-    };
-    let mut header = Vec::with_capacity(8);
-    header.extend_from_slice(&code.to_be_bytes());
-    header.extend_from_slice(&id.to_be_bytes());
-    let mut attributes = attribute(NFQA_VERDICT_HDR, &header);
-    if let QueueVerdict::Repeat { mark: Some(mark) } = verdict {
-        attributes.extend(attribute(NFQA_MARK, &mark.to_be_bytes()));
+/// A verdict message, built in place: header, `nfgenmsg`, the verdict header attribute
+/// and, with a mark, the mark attribute.
+struct VerdictMessage {
+    bytes: [u8; VerdictMessage::MAX],
+    length: usize,
+}
+
+impl VerdictMessage {
+    const WITHOUT_MARK: usize = NLMSG_HDRLEN + NFGENMSG_LEN + 4 + 8;
+    const MAX: usize = Self::WITHOUT_MARK + 4 + 4;
+
+    fn as_slice(&self) -> &[u8] {
+        self.bytes.get(..self.length).unwrap_or_default()
     }
-    encode(
-        (NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_VERDICT,
-        NLM_F_REQUEST,
-        0,
-        AF_UNSPEC,
-        queue,
-        &attributes,
-    )
+}
+
+impl std::ops::Deref for VerdictMessage {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+/// The verdict for packet `id`.
+fn encode_verdict(queue: u16, id: u32, verdict: QueueVerdict) -> VerdictMessage {
+    encode_verdict_message(NFQNL_MSG_VERDICT, queue, id, verdict)
+}
+
+/// A verdict message of `message_type`: `NFQNL_MSG_VERDICT` for packet `id`,
+/// `NFQNL_MSG_VERDICT_BATCH` for every held packet up to it.
+fn encode_verdict_message(
+    message_type: u16,
+    queue: u16,
+    id: u32,
+    verdict: QueueVerdict,
+) -> VerdictMessage {
+    let (code, mark) = match verdict {
+        QueueVerdict::Accept => (NF_ACCEPT, None),
+        QueueVerdict::Repeat { mark } => (NF_REPEAT, mark),
+    };
+    let length = VerdictMessage::WITHOUT_MARK + mark.map_or(0, |_| 8);
+    let mut bytes = [0; VerdictMessage::MAX];
+    let mut at = 0;
+    let mut put = |value: &[u8]| {
+        if let Some(target) = bytes.get_mut(at..at + value.len()) {
+            target.copy_from_slice(value);
+        }
+        at += value.len();
+    };
+    // nlmsghdr: length, type, flags, sequence, port.
+    put(&u32::try_from(length).unwrap_or(u32::MAX).to_ne_bytes());
+    put(&((NFNL_SUBSYS_QUEUE << 8) | message_type).to_ne_bytes());
+    put(&NLM_F_REQUEST.to_ne_bytes());
+    put(&[0; 8]);
+    // nfgenmsg: family, version, queue.
+    put(&[AF_UNSPEC, 0]);
+    put(&queue.to_be_bytes());
+    put(&12_u16.to_ne_bytes());
+    put(&NFQA_VERDICT_HDR.to_ne_bytes());
+    put(&code.to_be_bytes());
+    put(&id.to_be_bytes());
+    if let Some(mark) = mark {
+        put(&8_u16.to_ne_bytes());
+        put(&NFQA_MARK.to_ne_bytes());
+        put(&mark.to_be_bytes());
+    }
+    VerdictMessage { bytes, length }
 }
 
 /// Receive buffer: large enough that bursts of logged packets aren't lost. A report takes
@@ -394,6 +443,18 @@ impl NfqueueSocket {
         self.inner
             .socket
             .send(&encode_verdict(self.queue, id, verdict), 0)?;
+        Ok(())
+    }
+
+    /// Let every held packet up to `id` continue, in one message.
+    pub fn accept_up_to(&self, id: u32) -> io::Result<()> {
+        let message = encode_verdict_message(
+            NFQNL_MSG_VERDICT_BATCH,
+            self.queue,
+            id,
+            QueueVerdict::Accept,
+        );
+        self.inner.socket.send(&message, 0)?;
         Ok(())
     }
 
@@ -1019,6 +1080,40 @@ pub mod tests {
             message.get(NLMSG_HDRLEN + 2..NLMSG_HDRLEN + 4),
             Some(9_u16.to_be_bytes().as_slice())
         );
+    }
+
+    #[test]
+    fn encodes_verdicts_like_any_other_message() {
+        for (message_type, verdict) in [
+            (NFQNL_MSG_VERDICT, QueueVerdict::Accept),
+            (NFQNL_MSG_VERDICT, QueueVerdict::Repeat { mark: None }),
+            (NFQNL_MSG_VERDICT, QueueVerdict::Repeat { mark: Some(7) }),
+            (NFQNL_MSG_VERDICT_BATCH, QueueVerdict::Accept),
+        ] {
+            let (code, mark) = match verdict {
+                QueueVerdict::Accept => (NF_ACCEPT, None),
+                QueueVerdict::Repeat { mark } => (NF_REPEAT, mark),
+            };
+            let mut attributes = attribute(
+                NFQA_VERDICT_HDR,
+                &[code.to_be_bytes(), 42_u32.to_be_bytes()].concat(),
+            );
+            if let Some(mark) = mark {
+                push_attribute(&mut attributes, NFQA_MARK, &mark.to_be_bytes());
+            }
+            let expected = encode(
+                (NFNL_SUBSYS_QUEUE << 8) | message_type,
+                NLM_F_REQUEST,
+                0,
+                AF_UNSPEC,
+                9,
+                &attributes,
+            );
+            assert_eq!(
+                &*encode_verdict_message(message_type, 9, 42, verdict),
+                expected.as_slice()
+            );
+        }
     }
 
     #[test]
