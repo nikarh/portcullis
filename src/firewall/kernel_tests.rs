@@ -846,6 +846,8 @@ fn incremental<R: NftRunner>(
 ) -> (Vec<Vec<String>>, Slots) {
     let firewall = || NftablesFirewall::new(new(), scenario.options).saving_to(saved.to_path_buf());
     let mut current = firewall();
+    // What the saves of a run wrote, which the next save writes again where it can.
+    let mut saved_chains = super::SavedChains::default();
     let mut snapshots = Vec::new();
     let mut slots = Vec::new();
     for (index, (world, restart)) in scenario.steps.iter().enumerate() {
@@ -853,11 +855,13 @@ fn incremental<R: NftRunner>(
             Restart::None => {}
             Restart::Kept => {
                 current = firewall();
+                saved_chains = super::SavedChains::default();
                 current.restore().expect("restore kept rules");
             }
             Restart::Saved => {
                 current.cleanup().expect("cleanup");
                 current = firewall();
+                saved_chains = super::SavedChains::default();
                 current.restore().expect("restore saved rules");
             }
         }
@@ -869,7 +873,7 @@ fn incremental<R: NftRunner>(
                 scenario.monitor_all,
             )
             .unwrap_or_else(|error| panic!("step {index}: {error}"));
-        current.save(&plan).expect("save");
+        current.save(&plan, &mut saved_chains).expect("save");
         snapshots.push(snapshot());
         slots.push(current.slots());
     }

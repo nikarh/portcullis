@@ -78,7 +78,8 @@ const MAX_PINNED: usize = 1 << 18;
 const MAX_PREAMBLES: usize = 2;
 /// The same decision about the same connection target is reported once per interval.
 const REPORT_INTERVAL: Duration = Duration::from_mins(1);
-/// How often connections are looked at for held packets that waited too long.
+/// How often connections are looked at, at most, for held packets that waited too long and
+/// for connections that idled. They are looked at only when something is due.
 const EXPIRE_EVERY: Duration = Duration::from_millis(250);
 
 const TCP_SYN: u8 = 0x02;
@@ -138,7 +139,6 @@ pub fn spawn(
         (settings.checks.monitor, QueueOverflow::Accept, true),
     ] {
         let mut socket = NfqueueSocket::bind(queue, overflow)?.with_connections(overflow)?;
-        socket.set_receive_timeout(EXPIRE_EVERY)?;
         let mut checker = Checker::new(
             monitor,
             &settings,
@@ -149,8 +149,16 @@ pub fn spawn(
         let (bus, failed) = (bus.clone(), failed.clone());
         thread::spawn(move || {
             let mut overruns = Overruns::default();
-            let mut expired = Instant::now();
+            // When `expire` has something to do next; none while no connection is known.
+            let mut due: Option<Instant> = None;
+            let mut timeout = Timeout::default();
             loop {
+                if let Err(error) = timeout.update(&socket, due, Instant::now()) {
+                    let _ = failed.send(format!(
+                        "reading connections whose names are checked failed: {error}"
+                    ));
+                    return;
+                }
                 let packets = match socket.receive() {
                     Ok(packets) => packets,
                     Err(error)
@@ -185,9 +193,15 @@ pub fn spawn(
                 for packet in &packets {
                     checker.packet(packet, now, &mut out);
                 }
-                if now.duration_since(expired) >= EXPIRE_EVERY {
-                    checker.expire(now, &mut out);
-                    expired = now;
+                if !packets.is_empty() {
+                    // What the packets started is due no sooner than this.
+                    let soonest = now + checker.soonest_due();
+                    due = Some(due.map_or(soonest, |due| due.min(soonest)));
+                }
+                if due.is_some_and(|due| now >= due) {
+                    due = checker
+                        .expire(now, &mut out)
+                        .map(|next| next.max(now + EXPIRE_EVERY));
                 }
                 for (id, verdict) in out.verdicts {
                     if let Err(error) = socket.verdict(id, verdict) {
@@ -201,6 +215,34 @@ pub fn spawn(
         });
     }
     Ok(())
+}
+
+/// The receive timeout of a queue's socket, set so the thread wakes when something is due.
+#[derive(Debug, Default)]
+struct Timeout(Option<Duration>);
+
+impl Timeout {
+    /// Wake at `due`, or never without one. The timeout counts from each receive on, so a
+    /// receive may wake up to [`EXPIRE_EVERY`] off: it is set again only when it would be
+    /// further off than that, not before each receive.
+    fn update(
+        &mut self,
+        socket: &NfqueueSocket,
+        due: Option<Instant>,
+        now: Instant,
+    ) -> io::Result<()> {
+        let wanted = due.map(|due| due.saturating_duration_since(now));
+        let close = match (self.0, wanted) {
+            (None, None) => true,
+            (Some(set), Some(wanted)) => set.abs_diff(wanted) <= EXPIRE_EVERY,
+            _ => false,
+        };
+        if !close {
+            socket.set_receive_timeout(wanted)?;
+            self.0 = wanted;
+        }
+        Ok(())
+    }
 }
 
 /// What handling packets decided: verdicts, and events to report.
@@ -1163,9 +1205,15 @@ impl<S: Sets, T: Tracking> Checker<S, T> {
         self.finished.insert(key, now);
     }
 
+    /// How soon after a packet something it started can be due for [`Self::expire`].
+    fn soonest_due(&self) -> Duration {
+        HOLD_TIMEOUT.min(FINISHED).min(self.idle_check)
+    }
+
     /// Decide on connections whose held packets waited too long for the rest, and forget
-    /// those that idled and aren't tracked anymore.
-    pub fn expire(&mut self, now: Instant, out: &mut Output) {
+    /// those that idled and aren't tracked anymore. Returns when it has something to do
+    /// next, if anything is known.
+    pub fn expire(&mut self, now: Instant, out: &mut Output) -> Option<Instant> {
         self.finished
             .retain(|_, at| now.duration_since(*at) < FINISHED);
         let late: Vec<Tuple> = self
@@ -1208,6 +1256,17 @@ impl<S: Sets, T: Tracking> Checker<S, T> {
                 self.connections.remove(&key);
             }
         }
+        let finished = self.finished.values().map(|at| *at + FINISHED);
+        // The same tests as above.
+        let connections = self.connections.values().filter_map(|checked| {
+            let late = checked.held_since.map(|since| since + HOLD_TIMEOUT);
+            let idle = checked
+                .held
+                .is_empty()
+                .then(|| checked.last_seen + self.idle_check);
+            late.into_iter().chain(idle).min()
+        });
+        finished.chain(connections).min()
     }
 }
 
@@ -1704,10 +1763,11 @@ mod tests {
         let (id, out) = connection.client(0, &hello[..20]);
         assert_eq!(out.verdicts, []);
         let mut out = Output::default();
-        connection
+        let due = connection
             .checker
             .expire(connection.now + Duration::from_secs(2), &mut out);
         assert_eq!(out.verdicts, []);
+        assert_eq!(due, Some(connection.now + HOLD_TIMEOUT));
         connection
             .checker
             .expire(connection.now + HOLD_TIMEOUT, &mut out);
@@ -1738,7 +1798,9 @@ mod tests {
         // Idle for longer than any timeout: still tracked, still there.
         let mut out = Output::default();
         let later = connection.now + IDLE_CHECK * 100;
-        connection.checker.expire(later, &mut out);
+        let due = connection.checker.expire(later, &mut out);
+        // Asked again an idle check later.
+        assert_eq!(due, Some(later + IDLE_CHECK));
         connection.now = later;
         let second = b"GET /b HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
         let (id, out) = connection.client(length(first), second);
@@ -1746,10 +1808,12 @@ mod tests {
         // Forgotten once connection tracking has forgotten it.
         connection.checker.tracking.0.insert(connection.key);
         let mut out = Output::default();
-        connection
+        let due = connection
             .checker
             .expire(connection.now + IDLE_CHECK, &mut out);
         assert!(connection.checker.connections.is_empty());
+        // Nothing left to wait for.
+        assert_eq!(due, None);
     }
 
     #[test]

@@ -22,11 +22,13 @@ The sandboxing limits mistakes more than attackers: Portcullis runs as root and 
 
 ## Boot order
 
-Docker starts containers with a restart policy as soon as it starts, and the kernel forgets every firewall rule at a reboot. If those containers started before Portcullis had put rules in place, they would be unrestricted until it did. So Portcullis saves the rules of every update (in `state-dir`), and when it starts, before anything else:
+Docker starts containers with a restart policy as soon as it starts, and the kernel forgets every firewall rule at a reboot. If those containers started before Portcullis had put rules in place, they would be unrestricted until it did. So Portcullis saves its rules (in `state-dir`) after each update, and when it starts, before anything else:
 
 1. It puts the last saved rules back in place.
 2. It reports itself ready to systemd, which only then starts Docker.
 3. It waits for Docker to answer, however long that takes, then puts the rules for what is running now in place.
+
+Updates come in bursts (a container that restarts makes several), and each save writes all rules, so a save waits for the burst to end: a second after its last update, at most 5 seconds after its first. Stopping saves right away. A crash in between leaves the rules from before the burst saved; the next start puts those back, and its first update replaces them like any other.
 
 Between 1 and 3, containers on enforced networks are held back rather than let through. They come back with new bridge ports, which the restored rules don't know, so their first packets are held until Portcullis has their rules, and then go out, or are denied, as their labels say. Connections are delayed by a moment at boot, not lost. Containers on networks that aren't enforced aren't affected.
 
