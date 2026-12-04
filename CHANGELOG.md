@@ -3,118 +3,7 @@
 All notable changes to this project are documented in this file. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [Semantic Versioning](https://semver.org).
 
-## [0.5.1] - 2026-11-13
-
-### Fixes
-
-- Keep libnftables from reading other tables' sets on every DNS answer (#28) by @nikarh in #28
-- Keep a recreated container's connections and ICC aliases across Docker's event lag (#29) by @nikarh in #29
-- Give an address two running containers claim to the same one on every update (#30) by @nikarh in #30
-
-## [0.5.0] - 2026-11-13
-
-### Features
-
-- Read container policy labels from a file (#22) by @nikarh in #22
-
-### Performance
-
-- Faster rule updates with many containers (#23) by @nikarh in #23
-- Less work per update and per new container (#24) by @nikarh in #24
-
-### Documentation
-
-- Dark Reader leaves the website alone, it has its own dark theme (#26) by @nikarh in #26
-
-## [0.4.0] - 2026-11-07
-
-### Fixes
-
-- Close ways around ICC, egress and quarantine found in a bug hunt (#14) by @nikarh in #14
-- Stop quarantining containers for their own traffic, and fix audit suggestions (#16) by @nikarh in #16
-- Don't mix up a restarted or recreated container with its previous run (#17) by @nikarh in #17
-
-## [0.3.0] - 2026-11-06
-
-### Features
-
-- Look the names of host: rules up again while they are in use, with a hold per container by @nikarh
-
-### Fixes
-
-- Keep the addresses host: rules learned across a restart of Portcullis by @nikarh
-
-## [0.2.1] - 2026-11-06
-
-### Fixes
-
-- Renew a hostname's addresses when DNS answers give them again by @nikarh
-
-### Documentation
-
-- A changelog page, and the recent releases on the front page by @nikarh
-- Serve the docs at portcullis.arhipov.net by @nikarh
-
-## [0.2.0] - 2026-11-06
-
-### Features
-
-- Name patterns, port ranges, protocols and any or public destinations in labels by @nikarh
-- Multicast groups in icc.allow labels by @nikarh
-
-### Fixes
-
-- **firewall:** Match against named sets only, so rule updates don't misjudge traffic by @nikarh
-- **firewall:** Keep the rules a previous run left in place when starting by @nikarh
-- **dns:** Only count addresses of the name asked and its CNAMEs for host: rules by @nikarh
-- **audit:** Suggest labels only for new connections, with protocols, ranges and patterns by @nikarh
-- Don't warn about the ports of containers that are stopping by @nikarh
-- Don't recognise containers without a bridge port by their address and MAC by @nikarh
-- List --docker-root and --monitor-network in --help, and link the docs by @nikarh
-
-### Documentation
-
-- Name patterns, services, ip:public and ip:*, and what the audit folds by @nikarh
-- What IGMP from containers is, and when to allow it by @nikarh
-- Multicast in icc.allow, with a cluster example by @nikarh
-- Add the documentation site by @nikarh
-- Move the documentation from the README to the site by @nikarh
-- Point the config file, unit, scripts and comments at the docs site by @nikarh
-- A title of its own for the front page by @nikarh
-
-## [0.1.5] - 2026-11-04
-
-### Fixes
-
-- Give containers found before Docker reported them their DNS servers by @nikarh
-
-### Documentation
-
-- When Portcullis can't find containers without Docker, and what monitor mode's hold does by @nikarh
-
-## [0.1.4] - 2026-11-04
-
-### Features
-
-- Find new containers from the kernel and Docker's files, and hold unknown sources on monitored networks by @nikarh
-
-### Fixes
-
-- Attribute what new rules report as soon as they are in place by @nikarh
-
-## [0.1.3] - 2026-11-04
-
-### Features
-
-- Monitor networks named in the config, without labels by @nikarh
-
-## [0.1.2] - 2026-11-04
-
-### Fixes
-
-- **dns:** Let DNS answers through when Portcullis can't inspect them in time by @nikarh
-
-## [0.1.1] - 2026-11-04
+## [0.5.2] - 2026-12-04
 
 ### Features
 
@@ -161,6 +50,12 @@ All notable changes to this project are documented in this file. The format is b
 - **dist:** Harden the systemd unit, and never give up restarting by @nikarh
 - Builds of main say so in their version (PORTCULLIS_VERSION_SUFFIX) by @nikarh
 - Read settings from /etc/portcullis/config.toml by @nikarh
+- Monitor networks named in the config, without labels by @nikarh
+- Find new containers from the kernel and Docker's files, and hold unknown sources on monitored networks by @nikarh
+- Name patterns, port ranges, protocols and any or public destinations in labels by @nikarh
+- Multicast groups in icc.allow labels by @nikarh
+- Look the names of host: rules up again while they are in use, with a hold per container by @nikarh
+- Read container policy labels from a file (#22) by @nikarh
 
 ### Fixes
 
@@ -218,6 +113,30 @@ All notable changes to this project are documented in this file. The format is b
 - No color codes in diagnostic logs unless stderr is a terminal by @nikarh
 - Don't lose bursts of reports to a receive buffer capped at rmem_max by @nikarh
 - Number builds of main by commit count so their versions always grow by @nikarh
+- **dns:** Let DNS answers through when Portcullis can't inspect them in time by @nikarh
+- Attribute what new rules report as soon as they are in place by @nikarh
+- Give containers found before Docker reported them their DNS servers by @nikarh
+- **firewall:** Match against named sets only, so rule updates don't misjudge traffic by @nikarh
+- **firewall:** Keep the rules a previous run left in place when starting by @nikarh
+- **dns:** Only count addresses of the name asked and its CNAMEs for host: rules by @nikarh
+- **audit:** Suggest labels only for new connections, with protocols, ranges and patterns by @nikarh
+- Don't warn about the ports of containers that are stopping by @nikarh
+- Don't recognise containers without a bridge port by their address and MAC by @nikarh
+- List --docker-root and --monitor-network in --help, and link the docs by @nikarh
+- Renew a hostname's addresses when DNS answers give them again by @nikarh
+- Keep the addresses host: rules learned across a restart of Portcullis by @nikarh
+- Close ways around ICC, egress and quarantine found in a bug hunt (#14) by @nikarh
+- Stop quarantining containers for their own traffic, and fix audit suggestions (#16) by @nikarh
+- Don't mix up a restarted or recreated container with its previous run (#17) by @nikarh
+- Keep libnftables from reading other tables' sets on every DNS answer (#28) by @nikarh
+- Keep a recreated container's connections and ICC aliases across Docker's event lag (#29) by @nikarh
+- Give an address two running containers claim to the same one on every update (#30) by @nikarh
+- Don't update the rules when a change leaves them as they are (#36) by @nikarh
+- Get a new container's rules in place within milliseconds of its port coming up (#35) by @nikarh
+- Check the name connections through host: rules ask for (#37) by @nikarh
+- Find a restarted container's bridge port by its new namespace ID (#50) by @nikarh
+- Wait for Docker when its files don't say what a container's labels are (#56) by @nikarh
+- **deps:** Update the Rust dependencies by @nikarh
 
 ### Performance
 
@@ -232,6 +151,12 @@ All notable changes to this project are documented in this file. The format is b
 - **firewall:** Dispatch packets to per-source chains by @nikarh
 - **runtime:** Skip firewall apply when DNS results are unchanged by @nikarh
 - **firewall:** Report each flow at most once a minute by @nikarh
+- Faster rule updates with many containers (#23) by @nikarh
+- Less work per update and per new container (#24) by @nikarh
+- Put rule updates in place over nfnetlink, without libnftables (#40) by @nikarh
+- Put a container's firewall rules in place sooner (#52) by @nikarh
+- Less work when idle and when containers start and stop (#54) by @nikarh
+- Save only the networks' rules, and read Docker's state once at start (#55) by @nikarh
 
 ### Documentation
 
@@ -267,16 +192,19 @@ All notable changes to this project are documented in this file. The format is b
 - **e2e:** Mention that CI runs the suite by @nikarh
 - Verifying signed releases, and how releasing works by @nikarh
 - Remove the crates.io badge; portcullis on crates.io is another project by @nikarh
+- When Portcullis can't find containers without Docker, and what monitor mode's hold does by @nikarh
+- Name patterns, services, ip:public and ip:*, and what the audit folds by @nikarh
+- What IGMP from containers is, and when to allow it by @nikarh
+- Multicast in icc.allow, with a cluster example by @nikarh
+- Add the documentation site by @nikarh
+- Move the documentation from the README to the site by @nikarh
+- Point the config file, unit, scripts and comments at the docs site by @nikarh
+- A title of its own for the front page by @nikarh
+- A changelog page, and the recent releases on the front page by @nikarh
+- Serve the docs at portcullis.arhipov.net by @nikarh
+- Dark Reader leaves the website alone, it has its own dark theme (#26) by @nikarh
+- List the window before a new hostname's first lookup as a limitation (#43) by @nikarh
 
-[0.5.1]: https://github.com/nikarh/portcullis/compare/v0.5.0..v0.5.1
-[0.5.0]: https://github.com/nikarh/portcullis/compare/v0.4.0..v0.5.0
-[0.4.0]: https://github.com/nikarh/portcullis/compare/v0.3.0..v0.4.0
-[0.3.0]: https://github.com/nikarh/portcullis/compare/v0.2.1..v0.3.0
-[0.2.1]: https://github.com/nikarh/portcullis/compare/v0.2.0..v0.2.1
-[0.2.0]: https://github.com/nikarh/portcullis/compare/v0.1.5..v0.2.0
-[0.1.5]: https://github.com/nikarh/portcullis/compare/v0.1.4..v0.1.5
-[0.1.4]: https://github.com/nikarh/portcullis/compare/v0.1.3..v0.1.4
-[0.1.3]: https://github.com/nikarh/portcullis/compare/v0.1.2..v0.1.3
-[0.1.2]: https://github.com/nikarh/portcullis/compare/v0.1.1..v0.1.2
+[0.5.2]: https://github.com/nikarh/portcullis/compare/v0.5.1..v0.5.2
 
 <!-- generated by git-cliff -->
