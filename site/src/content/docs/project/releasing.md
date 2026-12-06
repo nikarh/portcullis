@@ -13,7 +13,9 @@ sidebar:
 2. Review and merge it. The **Release** workflow tags the merge commit and creates the GitHub release with the notes.
 3. The **Publish** workflow builds Portcullis for x86_64 and aarch64 with
    [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild), linked against glibc 2.28 so that it runs on
-   glibc 2.28 or newer, checks that it needs nothing newer and no library besides glibc's (`scripts/check-binary.sh`), runs the tests, packages the binary as `.deb` and Arch Linux packages with
+   glibc 2.28 or newer and with the list of crates it is built from embedded
+   ([cargo-auditable](https://github.com/rust-secure-code/cargo-auditable), for `cargo audit bin` and SBOM scanners),
+   checks that it needs nothing newer, no library besides glibc's and has that list (`scripts/check-binary.sh`), runs the tests, packages the binary as `.deb` and Arch Linux packages with
    [nfpm](https://nfpm.goreleaser.com/) and as a `.tar.gz` (`scripts/package.sh`, config in `dist/packaging/`), checks that the `.deb` installs, starts and purges, writes `SHA256SUMS` and its GPG signature, and
    uploads everything to the release.
 4. The **Docs** workflow builds the documentation from the tag and publishes it as `/vX.Y.Z/` on GitHub
