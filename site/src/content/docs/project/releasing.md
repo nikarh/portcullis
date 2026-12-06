@@ -16,7 +16,8 @@ sidebar:
    glibc 2.28 or newer and with the list of crates it is built from embedded
    ([cargo-auditable](https://github.com/rust-secure-code/cargo-auditable), for `cargo audit bin` and SBOM scanners),
    checks that it needs nothing newer, no library besides glibc's and has that list (`scripts/check-binary.sh`), runs the tests, packages the binary as `.deb` and Arch Linux packages with
-   [nfpm](https://nfpm.goreleaser.com/) and as a `.tar.gz` (`scripts/package.sh`, config in `dist/packaging/`), checks that the `.deb` installs, starts and purges, writes `SHA256SUMS` and its GPG signature, and
+   [nfpm](https://nfpm.goreleaser.com/) and as a `.tar.gz` with its SBOM, `<archive>.spdx.json` by
+   [Syft](https://github.com/anchore/syft) (`scripts/package.sh`, config in `dist/packaging/`), checks that the `.deb` installs, starts and purges, writes `SHA256SUMS` and its GPG signature, and
    uploads everything to the release.
 4. The **Docs** workflow builds the documentation from the tag and publishes it as `/vX.Y.Z/` on GitHub
    Pages, where it stays; the site's root then redirects to it. See [Writing the docs](/project/docs/#versions).
@@ -53,6 +54,7 @@ the newest file:
 | Asset | Contents |
 | --- | --- |
 | `portcullis-x86_64-linux-gnu.tar.gz`, `portcullis-aarch64-linux-gnu.tar.gz` | The binary, the systemd unit, the config file, the README, the changelog and the licenses, with no directory |
+| `portcullis-x86_64-linux-gnu.tar.gz.spdx.json`, `portcullis-aarch64-linux-gnu.tar.gz.spdx.json` | The SBOM of each archive (SPDX 2.3 JSON, by Syft): the crates its binary is built from |
 | `portcullis_amd64.deb`, `portcullis_arm64.deb` | Debian / Ubuntu packages |
 | `portcullis-x86_64.pkg.tar.zst`, `portcullis-aarch64.pkg.tar.zst` | Arch Linux packages |
 | `portcullis.service` | The systemd unit |
