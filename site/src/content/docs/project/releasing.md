@@ -11,8 +11,9 @@ sidebar:
    version in `Cargo.toml`, regenerates `CHANGELOG.md` with git-cliff from the conventional commits, and opens a pull
    request titled `Release vX.Y.Z` with the release notes as its body.
 2. Review and merge it. The **Release** workflow tags the merge commit and creates the GitHub release with the notes.
-3. The **Publish** workflow builds Portcullis for x86_64 and aarch64 on Ubuntu 22.04 (so it needs glibc 2.35 or
-   newer), runs the tests, packages the binary as `.deb` and Arch Linux packages with
+3. The **Publish** workflow builds Portcullis for x86_64 and aarch64 with
+   [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild), linked against glibc 2.28 so that it runs on
+   glibc 2.28 or newer, checks that it needs nothing newer and no library besides glibc's (`scripts/check-binary.sh`), runs the tests, packages the binary as `.deb` and Arch Linux packages with
    [nfpm](https://nfpm.goreleaser.com/) and as a `.tar.gz` (`scripts/package.sh`, config in `dist/packaging/`), checks that the `.deb` installs, starts and purges, writes `SHA256SUMS` and its GPG signature, and
    uploads everything to the release.
 4. The **Docs** workflow builds the documentation from the tag and publishes it as `/vX.Y.Z/` on GitHub
@@ -49,7 +50,7 @@ the newest file:
 
 | Asset | Contents |
 | --- | --- |
-| `portcullis-x86_64-linux-gnu.tar.gz`, `portcullis-aarch64-linux-gnu.tar.gz` | The binary, the systemd unit, the config file, the README and the licenses, with no directory |
+| `portcullis-x86_64-linux-gnu.tar.gz`, `portcullis-aarch64-linux-gnu.tar.gz` | The binary, the systemd unit, the config file, the README, the changelog and the licenses, with no directory |
 | `portcullis_amd64.deb`, `portcullis_arm64.deb` | Debian / Ubuntu packages |
 | `portcullis-x86_64.pkg.tar.zst`, `portcullis-aarch64.pkg.tar.zst` | Arch Linux packages |
 | `portcullis.service` | The systemd unit |
