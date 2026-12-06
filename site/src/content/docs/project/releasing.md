@@ -13,8 +13,13 @@ sidebar:
 2. Review and merge it. The **Release** workflow tags the merge commit and creates the GitHub release with the notes.
 3. The **Publish** workflow builds Portcullis for x86_64 and aarch64 with
    [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild), linked against glibc 2.28 so that it runs on
-   glibc 2.28 or newer, checks that it needs nothing newer and no library besides glibc's (`scripts/check-binary.sh`), runs the tests, packages the binary as `.deb` and Arch Linux packages with
-   [nfpm](https://nfpm.goreleaser.com/) and as a `.tar.gz` (`scripts/package.sh`, config in `dist/packaging/`), checks that the `.deb` installs, starts and purges, writes `SHA256SUMS` and its GPG signature, and
+   glibc 2.28 or newer and with the list of crates it is built from embedded
+   ([cargo-auditable](https://github.com/rust-secure-code/cargo-auditable), for `cargo audit bin` and SBOM scanners),
+   checks that it needs nothing newer, no library besides glibc's and has that list (`scripts/check-binary.sh`), runs the tests, packages the binary as `.deb` and Arch Linux packages with
+   [nfpm](https://nfpm.goreleaser.com/) and as a `.tar.gz` with its SBOM, `<archive>.spdx.json` by
+   [Syft](https://github.com/anchore/syft) (`scripts/package.sh`, config in `dist/packaging/`), checks that the `.deb` installs, starts and purges, signs GitHub attestations of the provenance of the archive and
+   the packages and of the archive's SBOM (`actions/attest`, see
+   [Verifying downloads](/start/installation/#attestations)), writes `SHA256SUMS` and its GPG signature, and
    uploads everything to the release.
 4. The **Docs** workflow builds the documentation from the tag and publishes it as `/vX.Y.Z/` on GitHub
    Pages, where it stays; the site's root then redirects to it. See [Writing the docs](/project/docs/#versions).
@@ -43,7 +48,8 @@ become `-` and `.`). After an update the job checks that apt, set up as in [Inst
 Both take the packages from the release itself, checked against its `SHA256SUMS`. To add a release to them again
 without building it again (say a repository job failed), run Publish by hand with its tag and *repositories-only*:
 `gh workflow run publish.yml -f tag=v0.1.1 -f repositories-only=true`. Versions the repositories have already are left
-as they are.
+as they are. Building a release again (Publish by hand with only its tag) fails for tags from before the archives
+had SBOMs (v0.5.2 and older), at the step that attests the archive's SBOM.
 
 Asset names never change, so `https://github.com/nikarh/portcullis/releases/latest/download/<name>` always points at
 the newest file:
@@ -51,6 +57,7 @@ the newest file:
 | Asset | Contents |
 | --- | --- |
 | `portcullis-x86_64-linux-gnu.tar.gz`, `portcullis-aarch64-linux-gnu.tar.gz` | The binary, the systemd unit, the config file, the README, the changelog and the licenses, with no directory |
+| `portcullis-x86_64-linux-gnu.tar.gz.spdx.json`, `portcullis-aarch64-linux-gnu.tar.gz.spdx.json` | The SBOM of each archive (SPDX 2.3 JSON, by Syft): the crates its binary is built from |
 | `portcullis_amd64.deb`, `portcullis_arm64.deb` | Debian / Ubuntu packages |
 | `portcullis-x86_64.pkg.tar.zst`, `portcullis-aarch64.pkg.tar.zst` | Arch Linux packages |
 | `portcullis.service` | The systemd unit |

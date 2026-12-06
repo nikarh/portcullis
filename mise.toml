@@ -6,6 +6,10 @@ nfpm = "2.48.0"
 node = "26.13.0"
 zig = "0.17.1"
 "github:rust-cross/cargo-zigbuild" = "0.24.1"
+# Embeds the list of crates in the release binaries, for `cargo audit bin` and SBOM scanners.
+"github:rust-secure-code/cargo-auditable" = "0.7.8"
+# The SBOMs (SPDX) of the release archives.
+syft = "1.57.2"
 
 [tasks.docs]
 description = "Serve the docs site locally with live reload, at http://localhost:4321"

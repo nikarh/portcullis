@@ -16,7 +16,8 @@
 # (Arch versions can't have + or -.)
 # Outputs portcullis_<amd64|arm64>.deb, portcullis-<arch>.pkg.tar.zst and
 # portcullis-<arch>-linux-gnu.tar.gz, names that don't change between versions, like the
-# other release files.
+# other release files, and the archive's SBOM, portcullis-<arch>-linux-gnu.tar.gz.spdx.json
+# (Syft's reading of the list of crates the binary carries; needs syft and jq).
 set -euo pipefail
 
 if [[ $# -ne 3 ]]; then
@@ -88,3 +89,10 @@ mtime=$(git log -1 --format=%ct 2>/dev/null || echo 0)
 mapfile -t files < <(cd "${archive}" && ls)
 tar --owner=0 --group=0 --numeric-owner --sort=name --mtime="@${mtime}" -C "${archive}" -cf - "${files[@]}" \
   | gzip -9n >"${out}/portcullis-${arch}-linux-gnu.tar.gz"
+
+# The archive's SBOM (SPDX): the crates the binary is built from, read from the list
+# cargo-auditable embeds in it.
+sbom=${out}/portcullis-${arch}-linux-gnu.tar.gz.spdx.json
+SYFT_CHECK_FOR_APP_UPDATE=false syft scan -q "${out}/portcullis-${arch}-linux-gnu.tar.gz" -o "spdx-json=${sbom}"
+jq -e '[.packages[] | select(.name == "portcullis")] | length == 1' "${sbom}" >/dev/null \
+  || { echo "${sbom} doesn't list the portcullis crate" >&2; exit 1; }

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Checks a Portcullis binary is what the release files promise: for the given architecture,
-# linked dynamically against glibc with the system's loader, and needing no glibc symbol newer
-# than 2.28. Runs on any architecture (it only reads the file), with binutils.
+# linked dynamically against glibc with the system's loader, needing no glibc symbol newer
+# than 2.28, and carrying the list of crates it is built from (cargo-auditable's .dep-v0
+# section, which `cargo audit bin` and SBOM scanners read). Runs on any architecture (it only
+# reads the file), with binutils.
 #
 #   scripts/check-binary.sh <x86_64|aarch64> <binary>
 set -euo pipefail
@@ -37,4 +39,6 @@ done
 newest=$(readelf -VW "${binary}" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n 1)
 [[ $(printf '%s\n' "${newest}" "${glibc}" | sort -V | tail -n 1) == "${glibc}" ]] \
   || fail "needs glibc ${newest}, newer than ${glibc}"
+readelf -SW "${binary}" | grep -q ' \.dep-v0 ' \
+  || fail "has no list of its dependencies (build it with cargo auditable)"
 echo "${binary}: ${arch}, ${loader}, ${libs[*]}, glibc ${newest}"
