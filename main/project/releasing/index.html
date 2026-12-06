@@ -62,17 +62,19 @@
 version in <code dir="auto">Cargo.toml</code>, regenerates <code dir="auto">CHANGELOG.md</code> with git-cliff from the conventional commits, and opens a pull
 request titled <code dir="auto">Release vX.Y.Z</code> with the release notes as its body.</li>
 <li>Review and merge it. The <strong>Release</strong> workflow tags the merge commit and creates the GitHub release with the notes.</li>
-<li>The <strong>Publish</strong> workflow builds Portcullis for x86_64 and aarch64 on Ubuntu 22.04, runs the tests, packages the
-binary as <code dir="auto">.deb</code> and Arch Linux packages with <a href="https://nfpm.goreleaser.com/">nfpm</a> (<code dir="auto">scripts/package.sh</code>, config
-in <code dir="auto">dist/packaging/</code>), checks that the <code dir="auto">.deb</code> installs, starts and purges, writes <code dir="auto">SHA256SUMS</code> and its GPG signature, and
+<li>The <strong>Publish</strong> workflow builds Portcullis for x86_64 and aarch64 on Ubuntu 22.04 (so it needs glibc 2.35 or
+newer), runs the tests, packages the binary as <code dir="auto">.deb</code> and Arch Linux packages with
+<a href="https://nfpm.goreleaser.com/">nfpm</a> and as a <code dir="auto">.tar.gz</code> (<code dir="auto">scripts/package.sh</code>, config in <code dir="auto">dist/packaging/</code>), checks that the <code dir="auto">.deb</code> installs, starts and purges, writes <code dir="auto">SHA256SUMS</code> and its GPG signature, and
 uploads everything to the release.</li>
 <li>The <strong>Docs</strong> workflow builds the documentation from the tag and publishes it as <code dir="auto">/vX.Y.Z/</code> on GitHub
 Pages, where it stays; the site’s root then redirects to it. See <a href="/main/project/docs/#versions">Writing the docs</a>.</li>
 </ol>
 <p>Every push to <code dir="auto">main</code> also updates the <code dir="auto">latest</code> pre-release (the <strong>Latest</strong> workflow): the tag moves to the new
 commit, the notes list the unreleased changes, and Publish uploads the same files, signed the same way, with the
-version marked as a build of main (<code dir="auto">0.1.1-dev+abc1234</code>, from <code dir="auto">PORTCULLIS_VERSION_SUFFIX</code>). It is never marked as
-GitHub’s latest release, so <code dir="auto">releases/latest</code> keeps pointing at the newest <code dir="auto">vX.Y.Z</code>.</p>
+version marked as a build of main (<code dir="auto">0.1.1-dev.205+abc1234</code>: the number of commits on <code dir="auto">main</code> and the commit, from
+<code dir="auto">PORTCULLIS_VERSION_SUFFIX</code>). Its packages take that number (<code dir="auto">0.1.1+dev205.abc1234</code> once v0.1.1 is out,
+<code dir="auto">0.1.1~dev205.abc1234</code> before), so each build of main is newer than the one before. It is never marked as GitHub’s
+latest release, so <code dir="auto">releases/latest</code> keeps pointing at the newest <code dir="auto">vX.Y.Z</code>.</p>
 <p>Publish then adds the Arch Linux packages to the <code dir="auto">portcullis</code> pacman repositories (<code dir="auto">scripts/pacman-repo.sh</code>), kept in
 pre-releases of their own: <code dir="auto">pacman-x86_64</code> and <code dir="auto">pacman-aarch64</code> for releases, <code dir="auto">pacman-latest-x86_64</code> and
 <code dir="auto">pacman-latest-aarch64</code> for builds of main. Each holds the repository database (<code dir="auto">portcullis.db</code>, <code dir="auto">portcullis.files</code>)
@@ -100,12 +102,8 @@ the newest file:</p>
 </thead>
 <tbody>
 <tr>
-<td><code dir="auto">portcullis-x86_64-linux-gnu</code>, <code dir="auto">portcullis-aarch64-linux-gnu</code></td>
-<td>The binary</td>
-</tr>
-<tr>
 <td><code dir="auto">portcullis-x86_64-linux-gnu.tar.gz</code>, <code dir="auto">portcullis-aarch64-linux-gnu.tar.gz</code></td>
-<td>The binary, the systemd unit, the config file, the README and the licenses</td>
+<td>The binary, the systemd unit, the config file, the README and the licenses, with no directory</td>
 </tr>
 <tr>
 <td><code dir="auto">portcullis_amd64.deb</code>, <code dir="auto">portcullis_arm64.deb</code></td>
