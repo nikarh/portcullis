@@ -76,13 +76,14 @@ PORTCULLIS_VERSION=${arch_version} nfpm package --config dist/packaging/nfpm.yam
   --packager archlinux --target "${out}/portcullis-${arch}.pkg.tar.zst"
 
 # The archive is flat (no directory), so `curl -L <url> | tar xz portcullis` takes the binary
-# alone. It has the unit and config as they are in dist/, for /usr/local/bin. The same bytes
-# for the same binary and commit: owners, order, times and gzip's header are fixed.
+# alone. It has the unit and config as they are in dist/, for /usr/local/bin, the README, the
+# changelog and the licenses. The same bytes for the same binary and commit: owners, order,
+# times and gzip's header are fixed.
 archive=target/archive
 rm -rf "${archive}"
 mkdir -p "${archive}"
 install -m 0755 "${binary}" "${archive}/portcullis"
-install -m 0644 dist/portcullis.service dist/config.toml README.md LICENSE-MIT LICENSE-APACHE "${archive}/"
+install -m 0644 dist/portcullis.service dist/config.toml README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "${archive}/"
 mtime=$(git log -1 --format=%ct 2>/dev/null || echo 0)
 mapfile -t files < <(cd "${archive}" && ls)
 tar --owner=0 --group=0 --numeric-owner --sort=name --mtime="@${mtime}" -C "${archive}" -cf - "${files[@]}" \

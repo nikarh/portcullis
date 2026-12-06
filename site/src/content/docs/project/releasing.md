@@ -50,7 +50,7 @@ the newest file:
 
 | Asset | Contents |
 | --- | --- |
-| `portcullis-x86_64-linux-gnu.tar.gz`, `portcullis-aarch64-linux-gnu.tar.gz` | The binary, the systemd unit, the config file, the README and the licenses, with no directory |
+| `portcullis-x86_64-linux-gnu.tar.gz`, `portcullis-aarch64-linux-gnu.tar.gz` | The binary, the systemd unit, the config file, the README, the changelog and the licenses, with no directory |
 | `portcullis_amd64.deb`, `portcullis_arm64.deb` | Debian / Ubuntu packages |
 | `portcullis-x86_64.pkg.tar.zst`, `portcullis-aarch64.pkg.tar.zst` | Arch Linux packages |
 | `portcullis.service` | The systemd unit |
