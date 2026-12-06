@@ -126,9 +126,9 @@ Asset names never change between releases, so `https://github.com/nikarh/portcul
 
 ## Builds of main
 
-The [`latest`](https://github.com/nikarh/portcullis/releases/tag/latest) pre-release has the same files, built and signed from the newest commit of `main`. Its version says so: `portcullis --version` prints something like `0.1.0-dev+abc1234`.
+The [`latest`](https://github.com/nikarh/portcullis/releases/tag/latest) pre-release has the same files, built and signed from the newest commit of `main`. Its version says so: `portcullis --version` prints something like `0.1.0-dev.205+abc1234`: the number of commits on `main` up to it, and the commit.
 
-Its packages are versioned by the number of commits on `main`: newer than the release `0.1.0` once that is out, older before it (`0.1.0+dev205.abc1234` or `0.1.0~dev205.abc1234`), so a package manager upgrades from one to the next. They have repositories of their own:
+Its packages are versioned by that number: newer than the release `0.1.0` once that is out, older before it (`0.1.0+dev205.abc1234` or `0.1.0~dev205.abc1234`), so a package manager upgrades from one to the next. They have repositories of their own:
 
 - apt: `https://github.com/nikarh/portcullis/releases/download/apt-latest/` instead of `.../apt/`.
 - pacman: `Server = https://github.com/nikarh/portcullis/releases/download/pacman-latest-$arch`.

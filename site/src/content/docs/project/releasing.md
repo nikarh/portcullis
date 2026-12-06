@@ -20,8 +20,10 @@ sidebar:
 
 Every push to `main` also updates the `latest` pre-release (the **Latest** workflow): the tag moves to the new
 commit, the notes list the unreleased changes, and Publish uploads the same files, signed the same way, with the
-version marked as a build of main (`0.1.1-dev+abc1234`, from `PORTCULLIS_VERSION_SUFFIX`). It is never marked as
-GitHub's latest release, so `releases/latest` keeps pointing at the newest `vX.Y.Z`.
+version marked as a build of main (`0.1.1-dev.205+abc1234`: the number of commits on `main` and the commit, from
+`PORTCULLIS_VERSION_SUFFIX`). Its packages take that number (`0.1.1+dev205.abc1234` once v0.1.1 is out,
+`0.1.1~dev205.abc1234` before), so each build of main is newer than the one before. It is never marked as GitHub's
+latest release, so `releases/latest` keeps pointing at the newest `vX.Y.Z`.
 
 Publish then adds the Arch Linux packages to the `portcullis` pacman repositories (`scripts/pacman-repo.sh`), kept in
 pre-releases of their own: `pacman-x86_64` and `pacman-aarch64` for releases, `pacman-latest-x86_64` and

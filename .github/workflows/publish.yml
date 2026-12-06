@@ -13,7 +13,7 @@ on:
         type: string
         required: true
       version-suffix:
-        description: Appended to the version from Cargo.toml, e.g. -dev+abc1234
+        description: Appended to the version from Cargo.toml, e.g. -dev.205+abc1234 (commits up to it, and the commit)
         type: string
         default: ""
   workflow_dispatch:
@@ -55,8 +55,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.TAG }}
-          # scripts/package.sh numbers a build of main by the commits up to it.
-          fetch-depth: 0
       - run: rustup toolchain install
       - name: Check the tag matches the version
         if: startsWith(env.TAG, 'v')
