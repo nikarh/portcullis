@@ -11,17 +11,19 @@ sidebar:
    version in `Cargo.toml`, regenerates `CHANGELOG.md` with git-cliff from the conventional commits, and opens a pull
    request titled `Release vX.Y.Z` with the release notes as its body.
 2. Review and merge it. The **Release** workflow tags the merge commit and creates the GitHub release with the notes.
-3. The **Publish** workflow builds Portcullis for x86_64 and aarch64 on Ubuntu 22.04, runs the tests, packages the
-   binary as `.deb` and Arch Linux packages with [nfpm](https://nfpm.goreleaser.com/) (`scripts/package.sh`, config
-   in `dist/packaging/`), checks that the `.deb` installs, starts and purges, writes `SHA256SUMS` and its GPG signature, and
+3. The **Publish** workflow builds Portcullis for x86_64 and aarch64 on Ubuntu 22.04 (so it needs glibc 2.35 or
+   newer), runs the tests, packages the binary as `.deb` and Arch Linux packages with
+   [nfpm](https://nfpm.goreleaser.com/) and as a `.tar.gz` (`scripts/package.sh`, config in `dist/packaging/`), checks that the `.deb` installs, starts and purges, writes `SHA256SUMS` and its GPG signature, and
    uploads everything to the release.
 4. The **Docs** workflow builds the documentation from the tag and publishes it as `/vX.Y.Z/` on GitHub
    Pages, where it stays; the site's root then redirects to it. See [Writing the docs](/project/docs/#versions).
 
 Every push to `main` also updates the `latest` pre-release (the **Latest** workflow): the tag moves to the new
 commit, the notes list the unreleased changes, and Publish uploads the same files, signed the same way, with the
-version marked as a build of main (`0.1.1-dev+abc1234`, from `PORTCULLIS_VERSION_SUFFIX`). It is never marked as
-GitHub's latest release, so `releases/latest` keeps pointing at the newest `vX.Y.Z`.
+version marked as a build of main (`0.1.1-dev.205+abc1234`: the number of commits on `main` and the commit, from
+`PORTCULLIS_VERSION_SUFFIX`). Its packages take that number (`0.1.1+dev205.abc1234` once v0.1.1 is out,
+`0.1.1~dev205.abc1234` before), so each build of main is newer than the one before. It is never marked as GitHub's
+latest release, so `releases/latest` keeps pointing at the newest `vX.Y.Z`.
 
 Publish then adds the Arch Linux packages to the `portcullis` pacman repositories (`scripts/pacman-repo.sh`), kept in
 pre-releases of their own: `pacman-x86_64` and `pacman-aarch64` for releases, `pacman-latest-x86_64` and
@@ -47,8 +49,7 @@ the newest file:
 
 | Asset | Contents |
 | --- | --- |
-| `portcullis-x86_64-linux-gnu`, `portcullis-aarch64-linux-gnu` | The binary |
-| `portcullis-x86_64-linux-gnu.tar.gz`, `portcullis-aarch64-linux-gnu.tar.gz` | The binary, the systemd unit, the config file, the README and the licenses |
+| `portcullis-x86_64-linux-gnu.tar.gz`, `portcullis-aarch64-linux-gnu.tar.gz` | The binary, the systemd unit, the config file, the README and the licenses, with no directory |
 | `portcullis_amd64.deb`, `portcullis_arm64.deb` | Debian / Ubuntu packages |
 | `portcullis-x86_64.pkg.tar.zst`, `portcullis-aarch64.pkg.tar.zst` | Arch Linux packages |
 | `portcullis.service` | The systemd unit |

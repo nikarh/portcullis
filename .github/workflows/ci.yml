@@ -37,7 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # scripts/package.sh numbers a build of main by the commits up to it.
+          # A build of main is numbered by the commits up to it, as in Latest.
           fetch-depth: 0
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -45,11 +45,15 @@ jobs:
         with:
           install_args: nfpm
       # As in Publish, from a debug build: the scripts and the install are what's tested.
-      - run: cargo build --locked
-        env:
-          PORTCULLIS_VERSION_SUFFIX: -dev+${{ github.sha }}
+      - run: PORTCULLIS_VERSION_SUFFIX="-dev.$(git rev-list --count HEAD)+${GITHUB_SHA::7}" cargo build --locked
       - run: scripts/package.sh x86_64 target/debug/portcullis out
       - run: scripts/check-deb.sh out/portcullis_amd64.deb
+      - name: Check the archive
+        run: |
+          set -euo pipefail
+          tar -tvzf out/portcullis-x86_64-linux-gnu.tar.gz
+          tar -xzf out/portcullis-x86_64-linux-gnu.tar.gz -C "$RUNNER_TEMP" portcullis
+          "$RUNNER_TEMP/portcullis" --version
 
   deny:
     name: dependency audit

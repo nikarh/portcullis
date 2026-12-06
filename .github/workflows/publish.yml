@@ -13,7 +13,7 @@ on:
         type: string
         required: true
       version-suffix:
-        description: Appended to the version from Cargo.toml, e.g. -dev+abc1234
+        description: Appended to the version from Cargo.toml, e.g. -dev.205+abc1234 (commits up to it, and the commit)
         type: string
         default: ""
   workflow_dispatch:
@@ -55,8 +55,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.TAG }}
-          # scripts/package.sh numbers a build of main by the commits up to it.
-          fetch-depth: 0
       - run: rustup toolchain install
       - name: Check the tag matches the version
         if: startsWith(env.TAG, 'v')
@@ -65,18 +63,11 @@ jobs:
       - run: cargo build --locked --release
         env:
           PORTCULLIS_VERSION_SUFFIX: ${{ inputs.version-suffix }}
-      - name: Archive
-        run: |
-          set -euo pipefail
-          target/release/portcullis --version
-          mkdir -p out portcullis
-          cp target/release/portcullis out/portcullis-${{ matrix.arch }}-linux-gnu
-          cp target/release/portcullis dist/portcullis.service dist/config.toml README.md LICENSE-MIT LICENSE-APACHE portcullis/
-          tar -czf out/portcullis-${{ matrix.arch }}-linux-gnu.tar.gz portcullis
+      - run: target/release/portcullis --version
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           install_args: nfpm
-      - name: Packages
+      - name: Packages and the archive
         run: |
           set -euo pipefail
           scripts/package.sh ${{ matrix.arch }} target/release/portcullis out

@@ -81,4 +81,4 @@ The state directory is `--state-dir`, else `state-dir` from the config file, els
 
 ## `--version`, `--help`
 
-`-V`, `--version` prints the version, such as `portcullis 0.2.0`, or `portcullis 0.2.0-dev+abc1234` for a build of `main`. `-h`, `--help` prints a summary of the commands and options.
+`-V`, `--version` prints the version, such as `portcullis 0.2.0`, or `portcullis 0.2.0-dev.205+abc1234` for a build of `main`. `-h`, `--help` prints a summary of the commands and options.
