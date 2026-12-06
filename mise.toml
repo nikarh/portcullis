@@ -1,8 +1,11 @@
-# Tools for the release and docs workflows (Rust itself comes from rust-toolchain.toml).
+# Tools for the release and docs workflows (Rust itself comes from rust-toolchain.toml). zig and cargo-zigbuild build
+# the release binaries against glibc 2.28 (scripts/check-binary.sh checks they need nothing newer).
 [tools]
 git-cliff = "2.14.2"
 nfpm = "2.48.0"
 node = "26.13.0"
+zig = "0.17.1"
+"github:rust-cross/cargo-zigbuild" = "0.24.1"
 
 [tasks.docs]
 description = "Serve the docs site locally with live reload, at http://localhost:4321"

@@ -16,7 +16,7 @@ license: MIT OR Apache-2.0
 overrides:
   deb:
     depends:
-      - libc6 (>= 2.35)
+      - libc6 (>= 2.28)
     # To look at the rules with nft; Portcullis itself doesn't need it.
     recommends:
       - nftables

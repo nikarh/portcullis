@@ -33,7 +33,7 @@ It covers outbound connections (by address, range, public internet or hostname),
 
 ## Install
 
-Packages for Debian, Ubuntu and Arch Linux, and an archive with the binary for other distributions, are in each [release](https://github.com/nikarh/portcullis/releases), for x86_64 and aarch64 Linux with glibc 2.35 or newer (they are built on Ubuntu 22.04). The packages are also in signed apt and pacman repositories. See [Installation](https://portcullis.arhipov.net/start/installation/), then the [Quick start](https://portcullis.arhipov.net/start/quick-start/).
+Packages for Debian, Ubuntu and Arch Linux, and an archive with the binary for other distributions, are in each [release](https://github.com/nikarh/portcullis/releases), for x86_64 and aarch64 Linux with glibc 2.28 or newer (RHEL/Alma/Rocky 8, Debian 10, Ubuntu 18.10 and newer). The packages are also in signed apt and pacman repositories. See [Installation](https://portcullis.arhipov.net/start/installation/), then the [Quick start](https://portcullis.arhipov.net/start/quick-start/).
 
 ## Documentation
 
