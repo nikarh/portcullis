@@ -48,6 +48,12 @@ jobs:
       - run: PORTCULLIS_VERSION_SUFFIX="-dev.$(git rev-list --count HEAD)+${GITHUB_SHA::7}" cargo build --locked
       - run: scripts/package.sh x86_64 target/debug/portcullis out
       - run: scripts/check-deb.sh out/portcullis_amd64.deb
+      - name: Check the archive
+        run: |
+          set -euo pipefail
+          tar -tvzf out/portcullis-x86_64-linux-gnu.tar.gz
+          tar -xzf out/portcullis-x86_64-linux-gnu.tar.gz -C "$RUNNER_TEMP" portcullis
+          "$RUNNER_TEMP/portcullis" --version
 
   deny:
     name: dependency audit

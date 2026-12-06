@@ -18,7 +18,7 @@ Docker can use iptables or nftables for its own rules; Portcullis works next to 
 
 ## Packages
 
-Each [release](https://github.com/nikarh/portcullis/releases) has packages for Debian and Ubuntu (`.deb`) and Arch Linux (`.pkg.tar.zst`), and the bare binary, alone and in an archive with the systemd unit, the config file, the README and the licenses. All of them are for x86_64 and aarch64 Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12 or later).
+Each [release](https://github.com/nikarh/portcullis/releases) has packages for Debian and Ubuntu (`.deb`) and Arch Linux (`.pkg.tar.zst`), and an archive with the binary, the systemd unit, the config file, the README and the licenses. All of them are for x86_64 and aarch64 Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12 or later): they are built on Ubuntu 22.04, and linked against its glibc.
 
 <Tabs syncKey="distro">
 <TabItem label="Debian / Ubuntu">
@@ -72,16 +72,19 @@ As Arch packages do, it leaves enabling the service to you, and its config enfor
 </TabItem>
 <TabItem label="Other distributions">
 
-Take `portcullis-x86_64-linux-gnu.tar.gz` or `portcullis-aarch64-linux-gnu.tar.gz` from a release, unpack it, and install the binary, the systemd unit and the config file:
+Take `portcullis-x86_64-linux-gnu.tar.gz` or `portcullis-aarch64-linux-gnu.tar.gz` from a release. It has no directory of its own: the binary, the systemd unit and the config file are at its top. Unpack those three and install them:
 
 ```bash
-tar -xzf portcullis-x86_64-linux-gnu.tar.gz
-sudo install -m 0755 portcullis/portcullis /usr/local/bin/
-sudo install -m 0644 portcullis/portcullis.service /etc/systemd/system/
-sudo install -D -m 0644 portcullis/config.toml /etc/portcullis/config.toml
+curl -fL https://github.com/nikarh/portcullis/releases/latest/download/portcullis-x86_64-linux-gnu.tar.gz \
+  | tar xz portcullis portcullis.service config.toml
+sudo install -m 0755 portcullis /usr/local/bin/
+sudo install -m 0644 portcullis.service /etc/systemd/system/
+sudo install -D -m 0644 config.toml /etc/portcullis/config.toml
 sudo systemctl daemon-reload
 sudo systemctl enable --now portcullis
 ```
+
+For the binary alone: `curl -L <url> | tar xz portcullis`.
 
 This config file enforces policies from the start; set `monitor = true` in it to begin in monitor mode. Without systemd, see [Running as a service](/guides/service/#without-systemd).
 
@@ -117,8 +120,7 @@ Asset names never change between releases, so `https://github.com/nikarh/portcul
 
 | Asset | Contents |
 | --- | --- |
-| `portcullis-x86_64-linux-gnu`, `portcullis-aarch64-linux-gnu` | The binary |
-| `portcullis-x86_64-linux-gnu.tar.gz`, `portcullis-aarch64-linux-gnu.tar.gz` | The binary, the systemd unit, the config file, the README and the licenses |
+| `portcullis-x86_64-linux-gnu.tar.gz`, `portcullis-aarch64-linux-gnu.tar.gz` | The binary, the systemd unit, the config file, the README and the licenses, with no directory |
 | `portcullis_amd64.deb`, `portcullis_arm64.deb` | Debian and Ubuntu packages |
 | `portcullis-x86_64.pkg.tar.zst`, `portcullis-aarch64.pkg.tar.zst` | Arch Linux packages |
 | `portcullis.service` | The systemd unit |

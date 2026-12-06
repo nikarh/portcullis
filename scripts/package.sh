@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds the .deb and Arch Linux packages of a Portcullis binary, with nfpm (see mise.toml).
+# Builds the .deb and Arch Linux packages of a Portcullis binary, with nfpm (see mise.toml), and
+# its release archive.
 #
 #   scripts/package.sh <x86_64|aarch64> <binary> <output dir>
 #
@@ -13,8 +14,9 @@
 #   Arch   0.1.0.dev205.abc1234     0.1.0dev205.abc1234
 #
 # (Arch versions can't have + or -.)
-# Outputs portcullis_<amd64|arm64>.deb and portcullis-<arch>.pkg.tar.zst, names that
-# don't change between versions, like the other release files.
+# Outputs portcullis_<amd64|arm64>.deb, portcullis-<arch>.pkg.tar.zst and
+# portcullis-<arch>-linux-gnu.tar.gz, names that don't change between versions, like the
+# other release files.
 set -euo pipefail
 
 if [[ $# -ne 3 ]]; then
@@ -72,3 +74,16 @@ PORTCULLIS_VERSION=${deb_version} nfpm package --config dist/packaging/nfpm.yaml
   --packager deb --target "${out}/portcullis_${goarch}.deb"
 PORTCULLIS_VERSION=${arch_version} nfpm package --config dist/packaging/nfpm.yaml \
   --packager archlinux --target "${out}/portcullis-${arch}.pkg.tar.zst"
+
+# The archive is flat (no directory), so `curl -L <url> | tar xz portcullis` takes the binary
+# alone. It has the unit and config as they are in dist/, for /usr/local/bin. The same bytes
+# for the same binary and commit: owners, order, times and gzip's header are fixed.
+archive=target/archive
+rm -rf "${archive}"
+mkdir -p "${archive}"
+install -m 0755 "${binary}" "${archive}/portcullis"
+install -m 0644 dist/portcullis.service dist/config.toml README.md LICENSE-MIT LICENSE-APACHE "${archive}/"
+mtime=$(git log -1 --format=%ct 2>/dev/null || echo 0)
+mapfile -t files < <(cd "${archive}" && ls)
+tar --owner=0 --group=0 --numeric-owner --sort=name --mtime="@${mtime}" -C "${archive}" -cf - "${files[@]}" \
+  | gzip -9n >"${out}/portcullis-${arch}-linux-gnu.tar.gz"
