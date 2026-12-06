@@ -127,6 +127,25 @@ Asset names never change between releases, so `https://github.com/nikarh/portcul
 | `portcullis.service` | The systemd unit |
 | `SHA256SUMS`, `SHA256SUMS.asc` | Checksums of all of the above, and their signature |
 
+### Attestations
+
+Every archive and package is built by the repository's Publish workflow, which signs a [provenance attestation](https://docs.github.com/en/actions/concepts/security/artifact-attestations) of it (which workflow built it, from which commit), and one of each archive's SBOM. The [GitHub CLI](https://cli.github.com/) checks them:
+
+```bash
+# Built from this repository by its workflow:
+gh attestation verify portcullis-x86_64-linux-gnu.tar.gz --repo nikarh/portcullis
+gh attestation verify portcullis_amd64.deb --repo nikarh/portcullis
+# The signed SBOM of an archive:
+gh attestation verify portcullis-x86_64-linux-gnu.tar.gz --repo nikarh/portcullis \
+  --predicate-type https://spdx.dev/Document/v2.3 --format json --jq '.[].verificationResult.statement.predicate'
+```
+
+The binary itself lists the crates it is built from ([cargo-auditable](https://github.com/rust-secure-code/cargo-auditable)), so scanners read them from the executable without the SBOM: `cargo audit bin portcullis`, `syft portcullis`, `trivy rootfs .`. To list what an archive's SBOM holds:
+
+```bash
+jq -r '.packages[] | "\(.name) \(.versionInfo)"' portcullis-x86_64-linux-gnu.tar.gz.spdx.json
+```
+
 ## Builds of main
 
 The [`latest`](https://github.com/nikarh/portcullis/releases/tag/latest) pre-release has the same files, built and signed from the newest commit of `main`. Its version says so: `portcullis --version` prints something like `0.1.0-dev.205+abc1234`: the number of commits on `main` up to it, and the commit.

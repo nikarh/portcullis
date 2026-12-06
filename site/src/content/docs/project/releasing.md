@@ -17,7 +17,9 @@ sidebar:
    ([cargo-auditable](https://github.com/rust-secure-code/cargo-auditable), for `cargo audit bin` and SBOM scanners),
    checks that it needs nothing newer, no library besides glibc's and has that list (`scripts/check-binary.sh`), runs the tests, packages the binary as `.deb` and Arch Linux packages with
    [nfpm](https://nfpm.goreleaser.com/) and as a `.tar.gz` with its SBOM, `<archive>.spdx.json` by
-   [Syft](https://github.com/anchore/syft) (`scripts/package.sh`, config in `dist/packaging/`), checks that the `.deb` installs, starts and purges, writes `SHA256SUMS` and its GPG signature, and
+   [Syft](https://github.com/anchore/syft) (`scripts/package.sh`, config in `dist/packaging/`), checks that the `.deb` installs, starts and purges, signs GitHub attestations of the provenance of the archive and
+   the packages and of the archive's SBOM (`actions/attest`, see
+   [Verifying downloads](/start/installation/#attestations)), writes `SHA256SUMS` and its GPG signature, and
    uploads everything to the release.
 4. The **Docs** workflow builds the documentation from the tag and publishes it as `/vX.Y.Z/` on GitHub
    Pages, where it stays; the site's root then redirects to it. See [Writing the docs](/project/docs/#versions).
@@ -46,7 +48,8 @@ become `-` and `.`). After an update the job checks that apt, set up as in [Inst
 Both take the packages from the release itself, checked against its `SHA256SUMS`. To add a release to them again
 without building it again (say a repository job failed), run Publish by hand with its tag and *repositories-only*:
 `gh workflow run publish.yml -f tag=v0.1.1 -f repositories-only=true`. Versions the repositories have already are left
-as they are.
+as they are. Building a release again (Publish by hand with only its tag) fails for tags from before the archives
+had SBOMs (v0.5.2 and older), at the step that attests the archive's SBOM.
 
 Asset names never change, so `https://github.com/nikarh/portcullis/releases/latest/download/<name>` always points at
 the newest file:
