@@ -40,7 +40,20 @@ jobs:
           # A build of main is numbered by the commits up to it, as in Latest.
           fetch-depth: 0
       - run: rustup toolchain install
+      # cargo-zigbuild's linker wrappers, whose paths change with zig's and cargo-zigbuild's versions and the glibc
+      # version of the target, are in every crate's fingerprint: a cache from before such a change would be restored
+      # as a full match, rebuilt from scratch and never saved. So the cache is keyed on them.
+      - name: Build cache key
+        id: zig
+        run: |
+          set -euo pipefail
+          zig=$(sed -nE 's/^zig = "([^"]+)".*/\1/p' mise.toml)
+          zigbuild=$(sed -nE 's/^"github:rust-cross\/cargo-zigbuild" = "([^"]+)".*/\1/p' mise.toml)
+          [[ -n $zig && -n $zigbuild ]]
+          echo "key=zig$zig-zigbuild$zigbuild" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ steps.zig.outputs.key }}-x86_64-unknown-linux-gnu.2.28
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           install_args: nfpm zig github:rust-cross/cargo-zigbuild
