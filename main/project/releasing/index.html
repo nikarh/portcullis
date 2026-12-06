@@ -62,8 +62,9 @@
 version in <code dir="auto">Cargo.toml</code>, regenerates <code dir="auto">CHANGELOG.md</code> with git-cliff from the conventional commits, and opens a pull
 request titled <code dir="auto">Release vX.Y.Z</code> with the release notes as its body.</li>
 <li>Review and merge it. The <strong>Release</strong> workflow tags the merge commit and creates the GitHub release with the notes.</li>
-<li>The <strong>Publish</strong> workflow builds Portcullis for x86_64 and aarch64 on Ubuntu 22.04 (so it needs glibc 2.35 or
-newer), runs the tests, packages the binary as <code dir="auto">.deb</code> and Arch Linux packages with
+<li>The <strong>Publish</strong> workflow builds Portcullis for x86_64 and aarch64 with
+<a href="https://github.com/rust-cross/cargo-zigbuild">cargo-zigbuild</a>, linked against glibc 2.28 so that it runs on
+glibc 2.28 or newer, checks that it needs nothing newer and no library besides glibc’s (<code dir="auto">scripts/check-binary.sh</code>), runs the tests, packages the binary as <code dir="auto">.deb</code> and Arch Linux packages with
 <a href="https://nfpm.goreleaser.com/">nfpm</a> and as a <code dir="auto">.tar.gz</code> (<code dir="auto">scripts/package.sh</code>, config in <code dir="auto">dist/packaging/</code>), checks that the <code dir="auto">.deb</code> installs, starts and purges, writes <code dir="auto">SHA256SUMS</code> and its GPG signature, and
 uploads everything to the release.</li>
 <li>The <strong>Docs</strong> workflow builds the documentation from the tag and publishes it as <code dir="auto">/vX.Y.Z/</code> on GitHub
@@ -103,7 +104,7 @@ the newest file:</p>
 <tbody>
 <tr>
 <td><code dir="auto">portcullis-x86_64-linux-gnu.tar.gz</code>, <code dir="auto">portcullis-aarch64-linux-gnu.tar.gz</code></td>
-<td>The binary, the systemd unit, the config file, the README and the licenses, with no directory</td>
+<td>The binary, the systemd unit, the config file, the README, the changelog and the licenses, with no directory</td>
 </tr>
 <tr>
 <td><code dir="auto">portcullis_amd64.deb</code>, <code dir="auto">portcullis_arm64.deb</code></td>
