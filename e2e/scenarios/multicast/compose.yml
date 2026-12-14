@@ -14,9 +14,9 @@ x-node: &node
     - sh
     - -c
     - >-
-      socat UDP4-RECVFROM:54328,ip-add-membership=224.2.2.3:eth0,fork SYSTEM:hostname &
+      udp-answer 54328 --group 224.2.2.3:eth0 &
       socat TCP-LISTEN:8080,fork,reuseaddr SYSTEM:hostname &
-      exec socat UDP4-RECVFROM:54327,ip-add-membership=224.2.2.3:eth0,ip-add-membership=224.2.2.4:eth0,fork SYSTEM:hostname
+      exec udp-answer 54327 --group 224.2.2.3:eth0 --group 224.2.2.4:eth0
 
 services:
   node-a: *node
