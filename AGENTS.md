@@ -21,6 +21,9 @@ with a version per release and one for `main`. The README is only an overview th
 - Write like the existing pages: plain, precise, engineer to engineer; no marketing. Don't document behaviour the code
   doesn't have.
 - Before committing docs changes run `mise run docs:build`: it fails on broken links and anchors.
+- `site/package.json` `overrides` force fixed versions of vulnerable transitive dependencies whose dependents
+  haven't caught up yet (css-select and css-what under svgo). Drop an override once the dependent requires a fixed
+  version itself.
 - `mise run docs` serves the site locally with live reload.
 - Released docs are frozen when a release is published (`.github/workflows/docs.yml`, `scripts/docs-publish.sh`);
   don't edit the `gh-pages` branch by hand.
