@@ -13,8 +13,14 @@ attacker_link="$(in_svc attacker cat /sys/class/net/eth0/iflink </dev/null)"
 attacker_port="$(ip -o link | awk -F': ' -v link="${attacker_link}" '$1 == link { split($2, name, "@"); print name[1] }')"
 host_service 7777
 # A UDP service on the host too: TCP ignores segments that came in a multicast frame.
-setsid socat UDP-RECVFROM:7778,fork SYSTEM:'echo host' </dev/null >/dev/null 2>&1 &
+setsid python3 "${E2E_DIR}/images/tester/udp-answer.py" 7778 --answer host </dev/null >/dev/null 2>&1 &
 host_udp_service=$!
+# Its checks only pass when nothing answers: they mean something once it listens.
+for _ in $(seq 50); do
+  ss -Hlun 'sport = :7778' | grep -q . && break
+  sleep 0.1
+done
+ss -Hlun 'sport = :7778' | grep -q . || fail "the host's UDP service on port 7778 did not start"
 # A UDP flow of the victim, for the attacker to try to get into.
 in_svc victim sh -c 'printf flow | socat -t2 -T2 - UDP:198.51.100.4:9000,sourceport=5555' >/dev/null
 

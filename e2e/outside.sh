@@ -57,17 +57,16 @@ up() {
   # HTTP, and HTTPS with a certificate for any name.
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
     -subj /CN=outside.test -keyout "${RUN_DIR}/tls.key" -out "${RUN_DIR}/tls.crt" 2>/dev/null
-  local echo
-  echo="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/http-echo.sh"
-  ip netns exec "${NS}" setsid python3 "$(dirname "${echo}")/http-server.py" 8081 \
-    >/dev/null 2>&1 &
+  local dir
+  dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  ip netns exec "${NS}" setsid python3 "${dir}/http-server.py" 8081 >/dev/null 2>&1 &
   ip netns exec "${NS}" setsid socat -T2 \
     "OPENSSL-LISTEN:8443,fork,reuseaddr,cert=${RUN_DIR}/tls.crt,key=${RUN_DIR}/tls.key,verify=0" \
-    "EXEC:${echo}" >/dev/null 2>&1 &
+    "EXEC:${dir}/http-echo.sh" >/dev/null 2>&1 &
   # One UDP socket per address, so replies come from the address the client sent to.
   for address in "${ADDRESSES[@]}" "${PUBLIC_ADDRESSES[@]}"; do
-    ip netns exec "${NS}" setsid socat -T2 "UDP-RECVFROM:9000,bind=${address},fork" \
-      "SYSTEM:echo ${address}" >/dev/null 2>&1 &
+    ip netns exec "${NS}" setsid python3 "${dir}/images/tester/udp-answer.py" \
+      9000 --bind "${address}" --answer "${address}" >/dev/null 2>&1 &
   done
   ip netns exec "${NS}" setsid dnsmasq --keep-in-foreground --no-resolv --no-hosts \
     --listen-address=198.51.100.2 --bind-interfaces --pid-file="${RUN_DIR}/dnsmasq.pid" \
@@ -88,7 +87,8 @@ up() {
       && ip netns exec "${NS}" ss -ltn | grep -q ':8443 ' \
       && ip netns exec "${NS}" ss -ltn | grep -q ':8081 ' \
       && ip netns exec "${NS}" ss -lun | grep -q '198.51.100.2:53 ' \
-      && ip netns exec "${NS}" ss -lun | grep -q '198.51.100.4:53 '; then
+      && ip netns exec "${NS}" ss -lun | grep -q '198.51.100.4:53 ' \
+      && (($(ip netns exec "${NS}" ss -lun | grep -c ':9000 ') == 8)); then
       return 0
     fi
     sleep 0.1
