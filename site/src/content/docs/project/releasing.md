@@ -10,7 +10,8 @@ sidebar:
 1. Run the **Create a release PR** workflow (Actions → Create a release PR → patch / minor / major). It bumps the
    version in `Cargo.toml`, regenerates `CHANGELOG.md` with git-cliff from the conventional commits, and opens a pull
    request titled `Release vX.Y.Z` with the release notes as its body.
-2. Review and merge it. The **Release** workflow tags the merge commit and creates the GitHub release with the notes.
+2. Review and merge it. The **Release** workflow tags the merge commit, creates the GitHub release with the notes,
+   and starts Publish and Docs.
 3. The **Publish** workflow builds Portcullis for x86_64 and aarch64 with
    [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild), linked against glibc 2.28 so that it runs on
    glibc 2.28 or newer and with the list of crates it is built from embedded
@@ -20,7 +21,7 @@ sidebar:
    [Syft](https://github.com/anchore/syft) (`scripts/package.sh`, config in `dist/packaging/`), checks that the `.deb` installs, starts and purges, signs GitHub attestations of the provenance of the archive and
    the packages and of the archive's SBOM (`actions/attest`, see
    [Verifying downloads](/start/installation/#attestations)), writes `SHA256SUMS` and its GPG signature, and
-   uploads everything to the release.
+   uploads everything to the release. It publishes only a tag whose commit is on `main`.
 4. The **Docs** workflow builds the documentation from the tag and publishes it as `/vX.Y.Z/` on GitHub
    Pages, where it stays; the site's root then redirects to it. See [Writing the docs](/project/docs/#versions).
 
@@ -45,11 +46,11 @@ architectures: `apt` for releases and `apt-latest` for builds of main. They are 
 `apt install portcullis=<version>`. The packages are named so that GitHub keeps the name (`~` and `+` in the version
 become `-` and `.`). After an update the job checks that apt, set up as in [Installation](/start/installation/), sees the new version.
 
-Both take the packages from the release itself, checked against its `SHA256SUMS`. To add a release to them again
-without building it again (say a repository job failed), run Publish by hand with its tag and *repositories-only*:
-`gh workflow run publish.yml -f tag=v0.1.1 -f repositories-only=true`. Versions the repositories have already are left
-as they are. Building a release again (Publish by hand with only its tag) fails for tags from before the archives
-had SBOMs (v0.5.2 and older), at the step that attests the archive's SBOM.
+Both get the packages Publish has just built, the same bytes as the release files, and are signed in the same job as
+`SHA256SUMS`. If a repository changed while Publish ran (another run added to it first), its upload stops rather than
+lose that run's packages: run Publish again by hand with the tag (`gh workflow run publish.yml -f tag=v0.1.1`).
+Versions the repositories have already are left as they are. Publishing a release again fails for tags from before
+the archives had SBOMs (v0.5.2 and older), whose scripts make none.
 
 Asset names never change, so `https://github.com/nikarh/portcullis/releases/latest/download/<name>` always points at
 the newest file:
@@ -63,25 +64,34 @@ the newest file:
 | `portcullis.service` | The systemd unit |
 | `SHA256SUMS`, `SHA256SUMS.asc` | Checksums of all of the above and their detached GPG signature |
 
+Dependabot proposes an update only once it is a week old, and its pull requests are merged by the **Auto-merge**
+workflow once every required check is green, except updates of GitHub Actions, which are merged by hand.
+
+### Credentials
+
+The workflows act with their own `GITHUB_TOKEN`, which is good for one repository and one run: no credential outlives
+a run or reaches another repository. Its events start no workflows, so each workflow starts the next itself: Release
+calls Publish and starts Docs, Latest calls Publish, and Create a release PR approves the checks of the pull request it
+opens (GitHub holds them for approval, as an outside contributor's).
+
+Publish keeps the tools apart from the credentials, one per job: the builds and the repositories' new indexes (cargo,
+zig, nfpm, syft, pacman's and apt's tools) are made with a read-only token and no secrets; the attestations (GitHub's
+OIDC token, `actions/attest`), the signing (`scripts/sign-release.sh`: gpg, with no token at all) and the upload
+(`gh`, `contents: write`) each get only what they need, and run nothing else. Likewise Create a release PR bumps the
+version and writes the changelog with a read-only token, and pushes the branch and opens the pull request in a job
+that runs only git and gh.
+
 ## One-time setup
 
-### Release bot and the `release` environment
+### The `release` environment
 
-The release workflows act as a GitHub App, like the other nikarh repositories: the app needs *Contents* and *Pull
-requests* read & write, and to be installed on the repository. The `release` environment (Settings → Environments)
-only allows the `main` and `release` branches and `v*` tags, and holds these secrets:
+The `release` environment (Settings → Environments) only allows the `main` branch and `v*` tags, and holds the signing
+key, used by Publish's sign job alone:
 
 | Secret | Value |
 | --- | --- |
-| `APP_CLIENT_ID` | The app's client ID (`Iv…`, on the app's settings page) |
-| `APP_PRIVATE_KEY` | A private key of the app (PEM) |
 | `GPG_PRIVATE_KEY` | ASCII armored private key that signs `SHA256SUMS` and the apt and pacman repositories |
 | `GPG_PASSPHRASE` | Its passphrase |
-
-```sh
-gh secret set APP_CLIENT_ID --env release --repo nikarh/portcullis --body <client id>
-gh secret set APP_PRIVATE_KEY --env release --repo nikarh/portcullis < release-bot.private-key.pem
-```
 
 ### GPG signing key
 
@@ -110,7 +120,9 @@ repository's allowed actions as well (Settings → Actions → General).
 
 ### Dependabot
 
-Dependabot updates actions and cargo dependencies weekly. The **Auto-merge** workflow squash-merges its pull requests
-once every required check of the `main` ruleset is green. If GitHub refuses to merge one that changes workflow files,
-add a fine-grained token as the `DEPENDABOT_MERGE_TOKEN` repository secret (Contents, Pull requests and Workflows:
-write).
+Dependabot updates actions, cargo dependencies and the docs site's npm packages weekly, each once its release is a week
+old (`cooldown`): a compromised release is usually found and pulled within days. The **Auto-merge** workflow
+squash-merges its pull requests once every required check of the `main` ruleset is green, except GitHub Actions
+updates (branches `dependabot/github_actions/*`): actions run next to the release credentials, so those are merged by
+hand after a look at what changed. If GitHub refuses to merge one that changes workflow files, add a fine-grained
+token as the `DEPENDABOT_MERGE_TOKEN` repository secret (Contents, Pull requests and Workflows: write).
