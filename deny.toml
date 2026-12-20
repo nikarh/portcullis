@@ -22,8 +22,6 @@ allow = ["MIT", "Apache-2.0", "Unicode-3.0"]
 
 [bans]
 multiple-versions = "deny"
-# The ecosystem is moving from syn 2 to 3; both are build-time only (derive macros).
-skip = [{ crate = "syn@2.0.119", reason = "tracing-attributes still uses syn 2" }]
 # Lint level for when a crate version requirement is `*`
 wildcards = "deny"
 highlight = "simplest-path"
